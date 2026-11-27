@@ -2248,22 +2248,30 @@ static bool tu_outline_hot_check(const ExitTBContext *ctx,
     return true;
 }
 
-static bool tu_hras_emit_local_irq_branch(const ExitTBContext *ctx,
+static bool tu_emit_local_irq_branch(const ExitTBContext *ctx,
         const ExitTBEmitState *state, IR1_INST *branch, int succ_id)
 {
     TranslationBlock *tb = ctx->curr_tb;
 
-    /* The caller has already selected an owner-local TU cold exit. */
-    if (!option_tu_hras || !option_rastoptp || !option_soft_ras ||
-        in_aot_translate || option_aot_save ||
-        succ_id != TU_TB_INDEX_TARGET || !ctx->target_in_current_tu ||
+    /* The caller has already selected the IRQ cold exit. Only a target
+     * in the same TU can use a fixed edge instead of a relink slot. */
+    if (succ_id != TU_TB_INDEX_TARGET || !ctx->target_in_current_tu ||
         !state->emitted_interrupt_check || !ir1_is_branch(branch) ||
         !(tb->flags & HF_CS64_MASK) || tb->cs_base ||
         (tb->flags & HF_CPL_MASK) != HF_CPL_MASK) {
         return false;
     }
-    /* Keep the IRQ check, but reuse the TU's fixed local edge rather than
-     * an 8-byte relink slot whose alignment NOP can enter a hot loop. */
+    bool jit_local = option_tu_hras && option_rastoptp && option_soft_ras &&
+                     !in_aot_translate && !option_aot_save;
+    bool aot_backedge = option_tiered && option_irq_backedge &&
+        in_aot_translate && option_aot_save && aot_cross_page_tu_enabled() &&
+        ir1_target_addr(branch) <= ir1_addr(branch);
+    if (!jit_local && !aot_backedge) {
+        return false;
+    }
+    /* TU assembly fixes the B before serialization. Its displacement stays
+     * valid when the whole TU moves. The IRQ exit and its relocations are
+     * emitted separately, and external edges still use their relink slots. */
     tb->s_data->tu_jmp[TU_TB_INDEX_TARGET] =
         get_current_inst_addr(tb) - (uintptr_t)tb->tc.ptr;
     latxs_append_ir2_opnda(LISA_B, 0);
@@ -2314,7 +2322,7 @@ static void latxs_tr_exit_tb_emit_link_stub(const ExitTBContext *ctx,
             state->deferred_tu_cold_exit = true;
             la_label_name(cold_exit_label, "TU direct cold exit");
 #ifdef CONFIG_SOFTMMU
-            if (!tu_hras_emit_local_irq_branch(ctx, state, branch, succ_id))
+            if (!tu_emit_local_irq_branch(ctx, state, branch, succ_id))
 #endif
             {
                 latxs_tr_gen_exit_tb_j_tb_link_cold(

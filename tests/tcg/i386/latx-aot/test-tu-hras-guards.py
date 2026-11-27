@@ -592,7 +592,9 @@ local_c = r'''
 #define TU_TB_INDEX_TARGET 1
 #define TB_JMP_RESET_OFFSET_INVALID 65535
 static int option_tu_hras = 2, option_rastoptp = 1, option_soft_ras = 1;
-static int in_aot_translate, option_aot_save, option_tiered;
+static int in_aot_translate, option_aot_save, option_tiered, option_irq_backedge;
+static bool cross_page_aot;
+static bool aot_cross_page_tu_enabled(void) { return cross_page_aot; }
 struct Data { uintptr_t tu_jmp[2]; uint32_t tu_link_ins; };
 typedef struct {
     struct { void *ptr; uintptr_t offset_in_tu; } tc; struct Data *s_data;
@@ -603,6 +605,8 @@ typedef struct { TranslationBlock *curr_tb; bool target_in_current_tu; } ExitTBC
 typedef struct { bool emitted_interrupt_check; } ExitTBEmitState;
 typedef struct { bool conditional; uint64_t pc, target; } IR1_INST;
 static bool ir1_is_branch(IR1_INST *branch) { return branch->conditional; }
+static uint64_t ir1_addr(IR1_INST *branch) { return branch->pc; }
+static uint64_t ir1_target_addr(IR1_INST *branch) { return branch->target; }
 static unsigned cursor;
 static uintptr_t get_current_inst_addr(TranslationBlock *tb)
 { return (uintptr_t)tb->tc.ptr + cursor * 4; }
@@ -611,7 +615,7 @@ static unsigned count;
 static void latxs_append_ir2_opnda(int opcode, int value)
 { assert(opcode == LISA_B && value == 0); count++; cursor++; }
 '''
-local_c += function(eob, 'static bool tu_hras_emit_local_irq_branch(')
+local_c += function(eob, 'static bool tu_emit_local_irq_branch(')
 local_c += function(tu, 'static bool tu_hras_local_branches_fit(')
 # The saved instruction must use the same TU-relative address as relocation.
 start = tu.index('            tb->s_data->tu_link_ins =')
@@ -644,7 +648,7 @@ int main(void)
     /* No cacheline phase adds a NOP or another branch to this local edge. */
     for (unsigned phase = 0; phase < 128; phase += 4) {
         cursor = phase / 4; count = 0;
-        assert(tu_hras_emit_local_irq_branch(&ctx, &state, &branch, 1));
+        assert(tu_emit_local_irq_branch(&ctx, &state, &branch, 1));
         assert(count == 1 && cursor == phase / 4 + 1);
         assert(data.tu_jmp[1] == phase);
         assert(tb.jmp_insn_offset[1] == 65535 && tb.jmp_reset_offset[1] == 65535);
@@ -672,9 +676,28 @@ int main(void)
         case 11: tb.cs_base = 1; break;
         }
         cursor = 14; count = 0; data.tu_jmp[1] = 65535;
-        assert(!tu_hras_emit_local_irq_branch(&ctx, &state, &branch, id));
+        assert(!tu_emit_local_irq_branch(&ctx, &state, &branch, id));
         assert(count == 0 && cursor == 14 && data.tu_jmp[1] == 65535);
     }
+    /* The cached loop edge does not need runtime RAS or a relink slot. */
+    for (unsigned mask = 0; mask < 128; ++mask) {
+        option_tu_hras = option_rastoptp = option_soft_ras = 0;
+        in_aot_translate = !!(mask & 1); option_aot_save = !!(mask & 2);
+        option_tiered = !!(mask & 4); option_irq_backedge = !!(mask & 8);
+        cross_page_aot = !!(mask & 16); ctx.target_in_current_tu = !!(mask & 32);
+        state.emitted_interrupt_check = true;
+        branch.target = (mask & 64) ? 0x4800 : 0x5800;
+        branch.conditional = true;
+        tb.cs_base = 0; tb.flags = HF_CS64_MASK | HF_CPL_MASK;
+        cursor = 15; count = 0; data.tu_jmp[1] = 65535;
+        bool local = mask == 127;
+        assert(tu_emit_local_irq_branch(&ctx, &state, &branch, 1) == local);
+        assert(count == local && cursor == 15 + count);
+        assert(data.tu_jmp[1] == (local ? 60 : 65535));
+        assert(tb.jmp_insn_offset[1] == 65535 && tb.jmp_reset_offset[1] == 65535);
+        assert(tb.link_opt[1] == 0);
+    }
+    option_tiered = 0;
     /* Every pair of words in a TU of at most 2^25 words fits signed B26. */
     for (int mode = 1; mode <= 2; mode++) {
         option_tu_hras = mode; finished = 0;
