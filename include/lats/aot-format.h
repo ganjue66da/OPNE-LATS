@@ -12,7 +12,7 @@
 #define AOT_TU   0x04
 #define AOT_TU_FLAG_BIT 10
 
-#define AOT_FORMAT_VERSION "-format36"
+#define AOT_FORMAT_VERSION "-format37"
 
 #define AOT_PAGE_MAGIC 0x66666666
 #define AOT_MERGED_MAGIC 0x77777777
@@ -473,6 +473,8 @@ typedef enum aot_rel_kind {
     AOT_NATIVE_SYSTEM,
     /* Source-TB owned direct BL to another guarded direct-entry LLVM function. */
     AOT_NATIVE_LINKED_CALL,
+    /* Materialize a guest address with a zero low 12-bit field. */
+    LOAD_GUEST_PAGE_ADDR,
 } aot_rel_kind;
 
 #define AOT_NATIVE_CALL_STUB_SIZE 64

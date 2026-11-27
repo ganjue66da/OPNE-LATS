@@ -57,6 +57,19 @@ static inline bool aot_guest_addr_fits_s32(uint64_t guest_addr)
            guest_addr >= UINT64_C(0xffffffff80000000);
 }
 
+/* LU12I.W, optionally followed by LU32I.D, both sign-extend. */
+static inline unsigned aot_guest_page_reloc_slots(uint64_t addr)
+{
+    if (addr & 0xfff) {
+        return 0;
+    }
+    if (aot_guest_addr_fits_s32(addr)) {
+        return 1;
+    }
+    return addr <= UINT64_C(0x0007ffffffffffff) ||
+           addr >= UINT64_C(0xfff8000000000000) ? 2 : 0;
+}
+
 /* Debug counters shared by load, save and validation paths. */
 #if DEBUG_AOT
 extern uint64_t cpu_loop_exec_tb_time;

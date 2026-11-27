@@ -630,6 +630,8 @@ static bool aot_reloc_slots_valid(const aot_rel *rel)
     case LOAD_GUEST_ADDR:
     case LOAD_GUEST_ADDR32:
         return rel->rel_slots_num == 2 || rel->rel_slots_num == 3;
+    case LOAD_GUEST_PAGE_ADDR:
+        return rel->rel_slots_num == 1 || rel->rel_slots_num == 2;
     case SC_TABLE_BEGIN ... SC_TABLE_END:
         return rel->rel_slots_num == 2;
     case LOAD_BY_GUEST_ADDR_CPU_NEG_ITLB:
@@ -1738,6 +1740,25 @@ static bool aot_hras_call_loads_valid(const aot_block *block,
         const aot_rel *rel = &rels[i];
         uint32_t words[3];
         uint64_t start = member_start + (uint64_t)rel->tc_offset;
+        if (rel->kind == LOAD_GUEST_PAGE_ADDR) {
+            uint64_t member_size = (uint64_t)block->ir2_num * 4;
+            uint64_t width = (uint64_t)rel->rel_slots_num * 4;
+
+            if (!aot_reloc_slots_valid(rel) || (start & 3) ||
+                start > code_size || width > code_size - start ||
+                rel->tc_offset > member_size ||
+                width > member_size - rel->tc_offset) {
+                return false;
+            }
+            memcpy(words, code + start, width);
+            unsigned rd = words[0] & 31;
+            if (!rd || (words[0] & 0xfe000000U) != 0x14000000U ||
+                (rel->rel_slots_num == 2 &&
+                 (words[1] & 0xfe00001fU) != (0x16000000U | rd))) {
+                return false;
+            }
+            continue;
+        }
         if (rel->kind != LOAD_HRAS_CALL_HELPER &&
             rel->kind != LOAD_HRAS_CALL_RET0_ADDR &&
             rel->kind != LOAD_HRAS_FSHT_BASE &&

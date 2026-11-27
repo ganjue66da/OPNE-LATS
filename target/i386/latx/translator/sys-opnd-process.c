@@ -483,6 +483,34 @@ void latxs_convert_mem_opnd_no_offset(IR2_OPND *opnd2, IR1_OPND *opnd1)
  */
 
 
+static bool aot_can_fold_rip(const TranslationBlock *tb)
+{
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    /* A page-aligned rebase preserves the scalar access displacement. */
+    return tb && option_sys_aot && option_aot_save && in_aot_translate &&
+           !option_tb_pcrel && !option_page_pcrel && tb_is_tu(tb);
+#else
+    return false;
+#endif
+}
+
+static void aot_load_guest_page_to_ir2(IR2_OPND *dst, uint64_t addr,
+                                       unsigned slots)
+{
+    TRANSLATION_DATA *td = lsenv->tr_data;
+    TranslationBlock *tb = td->curr_tb;
+
+    add_curr_rel_entry(tb, LOAD_GUEST_PAGE_ADDR, td->ir2_asm_nr << 2,
+                       slots, -1, addr - tb->pc);
+    latxs_append_ir2_opnd1i(LISA_LU12I_W, dst, (addr >> 12) & 0xfffff);
+    if (slots == 2) {
+        latxs_append_ir2_opnd1i(LISA_LU32I_D, dst, (addr >> 32) & 0xfffff);
+    }
+}
+
+static void convert_mem_opnd_selected(IR2_OPND *mem_base, int *mem_offset,
+        IR1_OPND *opnd1, int bias, int addr_size, bool fold_rip);
+
 void latxs_convert_mem_opnd_opt(IR2_OPND *mem_base, int *mem_offset,
         IR1_OPND *opnd1, int addr_size)
 {
@@ -492,8 +520,7 @@ void latxs_convert_mem_opnd_opt(IR2_OPND *mem_base, int *mem_offset,
     latxs_convert_mem_opnd_with_bias_opt(mem_base, mem_offset, opnd1, 0, addr_size);
 }
 
-#ifdef LATXS_IMM_CACHE_ENABLE
-static bool imm_cache_segment_base_applied(IR1_OPND *opnd1)
+static bool segment_base_applied(IR1_OPND *opnd1)
 {
     TRANSLATION_DATA *td = lsenv->tr_data;
     int seg_num;
@@ -508,10 +535,16 @@ static bool imm_cache_segment_base_applied(IR1_OPND *opnd1)
     }
     return true;
 }
-#endif
 
 void latxs_convert_mem_opnd_with_bias_opt(IR2_OPND *mem_base, int *mem_offset,
         IR1_OPND *opnd1, int bias, int addr_size)
+{
+    /* Public address consumers may modify the returned base in place. */
+    convert_mem_opnd_selected(mem_base, mem_offset, opnd1, bias, addr_size, false);
+}
+
+static void convert_mem_opnd_selected(IR2_OPND *mem_base, int *mem_offset,
+        IR1_OPND *opnd1, int bias, int addr_size, bool fold_rip)
 {
     if (addr_size < 0) {
         addr_size = latxs_ir1_addr_size(lsenv->tr_data->curr_ir1_inst);
@@ -542,6 +575,12 @@ void latxs_convert_mem_opnd_with_bias_opt(IR2_OPND *mem_base, int *mem_offset,
         TRANSLATION_DATA *td = lsenv->tr_data;
         TranslationBlock *tb __attribute__((unused)) = lsenv->tr_data->curr_tb;
         int64_t offset;
+        int rip_disp = 0;
+        unsigned page_slots = 0;
+        bool fold_aot = fold_rip && aot_can_fold_rip(tb);
+#ifdef LATXS_IMM_CACHE_ENABLE
+        bool new_rip_cache = false;
+#endif
         /* offset = next_IP + offset */
         if (option_tb_pcrel) {
             offset = ir1_addr_next(lsenv->tr_data->curr_ir1_inst) +
@@ -556,7 +595,7 @@ void latxs_convert_mem_opnd_with_bias_opt(IR2_OPND *mem_base, int *mem_offset,
 
 #ifdef LATXS_IMM_CACHE_ENABLE
         if (!can_do_imm() || !option_imm_rip || addr_size != 8 ||
-            imm_cache_segment_base_applied(opnd1) ||
+            segment_base_applied(opnd1) ||
             imm_cache_skip_for_instptr()) {
             ea = latxs_ra_alloc_itemp();
             goto imm_cache_exit_rip_opt;
@@ -593,15 +632,52 @@ void latxs_convert_mem_opnd_with_bias_opt(IR2_OPND *mem_base, int *mem_offset,
                 }
                 return;
             } else {
+                new_rip_cache = true;
                 if (option_imm_debug) {
                     imm_log("[Result] init imm cache rip(hamt)\n");
                 }
             }
         }
+        /* Cache hits, including pre-cache entries, returned unchanged. */
     imm_cache_exit_rip_opt:
 #endif
 
-        if (option_aot_save) {
+        if (fold_rip && addr_size == 8 && is_pc_r == 1 &&
+            ((!option_aot_save && !in_aot_translate) || fold_aot) &&
+            !segment_base_applied(opnd1)) {
+            int low = (uint64_t)offset & 0xfff;
+            int disp = (low ^ 0x800) - 0x800;
+            uint64_t base = (uint64_t)offset - disp;
+            unsigned slots = fold_aot ? aot_guest_page_reloc_slots(base) : 0;
+            bool can_fold = !fold_aot || slots;
+#ifdef LATXS_IMM_CACHE_ENABLE
+            /* The existing cache updater adds signed int64 values. Avoid
+             * crossing its signed range; address arithmetic itself is u64. */
+            if (new_rip_cache &&
+                ((disp < 0 && offset > INT64_MAX + disp) ||
+                 (disp > 0 && offset < INT64_MIN + disp))) {
+                can_fold = false;
+            }
+#endif
+            if (can_fold) {
+                offset = base;
+                rip_disp = disp;
+                page_slots = slots;
+#ifdef LATXS_IMM_CACHE_ENABLE
+                if (new_rip_cache) {
+                    imm_cache_update_by_diff(imm_cache->curr_opt_cache_id, -disp);
+                    /* The scalar access uses an immediate, not an in-place
+                     * ADDI. Do not authorize updates by later consumers. */
+                }
+#endif
+            }
+        }
+
+        if (page_slots) {
+            /* A rebase preserves the guest page offset, so the signed
+             * displacement in the scalar access needs no patch. */
+            aot_load_guest_page_to_ir2(&ea, offset, page_slots);
+        } else if (option_aot_save) {
             aot_load_guest_addr_to_ir2(&ea, offset,
                     is_pc_r == 2 ? LOAD_GUEST_ADDR32 : LOAD_GUEST_ADDR);
         } else {
@@ -655,7 +731,7 @@ void latxs_convert_mem_opnd_with_bias_opt(IR2_OPND *mem_base, int *mem_offset,
 
         /* construct IR2_OPND_MEM */
         *mem_base = ea;
-        *mem_offset = 0;
+        *mem_offset = rip_disp;
         return;
     }
 
@@ -692,7 +768,7 @@ void latxs_convert_mem_opnd_with_bias_opt(IR2_OPND *mem_base, int *mem_offset,
         skip_imm_opt = true;
     }
     if (!can_do_imm() || !option_imm_pattern || skip_imm_opt || addr_size != 8 ||
-        imm_cache_segment_base_applied(opnd1) ||
+        segment_base_applied(opnd1) ||
         imm_cache_skip_for_instptr()) {
         ea = latxs_ra_alloc_itemp();
         goto imm_cache_exit_pattern_opt;
@@ -962,7 +1038,7 @@ void latxs_convert_mem_opnd_with_bias(IR2_OPND *mem_base, int *mem_offset,
 #ifdef LATXS_IMM_CACHE_ENABLE
         IMM_CACHE_RES response = {0};
         if (!can_do_imm() || !option_imm_rip || addr_size != 8 ||
-            imm_cache_segment_base_applied(opnd1) ||
+            segment_base_applied(opnd1) ||
             imm_cache_skip_for_instptr()) {
             ea = latxs_ra_alloc_itemp();
             goto imm_cache_exit_rip;
@@ -1100,7 +1176,7 @@ void latxs_convert_mem_opnd_with_bias(IR2_OPND *mem_base, int *mem_offset,
         skip_imm_opt = true;
     }
     if (!can_do_imm() || !option_imm_pattern || skip_imm_opt || addr_size != 8 ||
-        imm_cache_segment_base_applied(opnd1) ||
+        segment_base_applied(opnd1) ||
         imm_cache_skip_for_instptr()) {
         ea = latxs_ra_alloc_itemp();
         goto imm_cache_exit_pattern;
@@ -1394,13 +1470,15 @@ void latxs_load_ir1_mem_to_ir2(IR2_OPND *opnd2,
 
 #ifdef CONFIG_SOFTMMU
     if (can_do_hamt(lsenv->cpu_state)) {
-        latxs_convert_mem_opnd_opt(&mem_base, &mem_offset, opnd1, addr_size);
+        convert_mem_opnd_selected(&mem_base, &mem_offset, opnd1,
+                                  0, addr_size, true);
     } else {
         latxs_convert_mem_opnd(&mem_base, &mem_offset, opnd1, addr_size);
     }
 #else
     /*latxs_convert_mem_opnd(&mem_base, &mem_offset, opnd1, addr_size);*/
-    latxs_convert_mem_opnd_opt(&mem_base, &mem_offset, opnd1, addr_size);
+    convert_mem_opnd_selected(&mem_base, &mem_offset, opnd1,
+                                  0, addr_size, true);
 #endif
 
     IR2_OPCODE mem_opcode = LISA_INVALID;
@@ -2028,13 +2106,15 @@ void latxs_store_ir2_to_ir1_mem(IR2_OPND *value_opnd,
 
 #ifdef CONFIG_SOFTMMU
     if (can_do_hamt(lsenv->cpu_state)) {
-        latxs_convert_mem_opnd_opt(&mem_base, &mem_offset, opnd1, addr_size);
+        convert_mem_opnd_selected(&mem_base, &mem_offset, opnd1,
+                                  0, addr_size, true);
     } else {
         latxs_convert_mem_opnd(&mem_base, &mem_offset, opnd1, addr_size);
     }
 #else
     /*latxs_convert_mem_opnd(&mem_base, &mem_offset, opnd1, addr_size);*/
-    latxs_convert_mem_opnd_opt(&mem_base, &mem_offset, opnd1, addr_size);
+    convert_mem_opnd_selected(&mem_base, &mem_offset, opnd1,
+                                  0, addr_size, true);
 #endif
 
     IR2_OPCODE mem_opcode = LISA_INVALID;
