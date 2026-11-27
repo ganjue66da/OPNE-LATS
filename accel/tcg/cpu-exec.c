@@ -2738,8 +2738,25 @@ static void latx_njc_aligned_free(LatxNJC *cache)
 void tcg_alloc_jump_caches(CPUJumpCache **jc, LatxNJC **njc)
 {
     size_t n = latx_jmp_cache_size();
+    size_t jc_size = sizeof(**jc) + n * sizeof((*jc)->array[0]);
+    size_t deps_size = 0;
 
-    *jc = g_malloc0(sizeof(**jc) + n * sizeof((*jc)->array[0]));
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    if (latx_jmp_cache_hash_mode() == LATX_JMP_CACHE_HASH_PAGE &&
+        (jit_tu_enabled() || aot_tu_enabled())) {
+        deps_size = sizeof(CPUJumpCacheDeps);
+        QEMU_BUILD_BUG_ON(sizeof(CPUJumpCacheEntry) %
+                          __alignof__(CPUJumpCacheDeps));
+        QEMU_BUILD_BUG_ON(sizeof(CPUJumpCache) %
+                          __alignof__(CPUJumpCacheDeps));
+    }
+#endif
+    *jc = g_malloc0(jc_size + deps_size);
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    if (deps_size) {
+        (*jc)->deps = (void *)((char *)*jc + jc_size);
+    }
+#endif
     *njc = NULL;
     if (latx_jmp_cache_compact_enabled()) {
         *njc = option_table_addr ? latx_njc_aligned_alloc(n) :

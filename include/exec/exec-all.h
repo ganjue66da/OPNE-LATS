@@ -133,7 +133,6 @@ void latx_pcid_cache_destroy(CPUState *cpu);
 void latx_pcid_cache_reset(CPUState *cpu);
 void latx_pcid_jump_invalidate(CPUState *cpu, vaddr pc, TranslationBlock *tb);
 void latx_pcid_jump_flush(CPUState *cpu);
-void latx_pcid_jump_flush_page(CPUState *cpu, vaddr pc);
 /**
  * tlb_flush_all_cpus:
  * @cpu: src CPU of the flush

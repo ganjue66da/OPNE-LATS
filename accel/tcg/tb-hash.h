@@ -38,6 +38,7 @@
 #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
 #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
 #define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
+#define TB_JMP_PAGE_BUCKETS (TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE)
 
 static inline unsigned int tb_jmp_cache_hash_page_legacy(vaddr pc)
 {
@@ -216,6 +217,48 @@ tb_jmp_cache_load(CPUJumpCacheEntry *entry, bool pcrel)
     return qatomic_rcu_read(&entry->tb);
 }
 
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+static inline unsigned int tb_jmp_cache_dep_slot(vaddr page)
+{
+    uint64_t vpn = page >> TARGET_PAGE_BITS;
+
+    vpn ^= vpn >> (2 * TB_JMP_DEP_BITS);
+    return (vpn ^ (vpn >> TB_JMP_DEP_BITS)) & ((1U << TB_JMP_DEP_BITS) - 1);
+}
+
+static inline void tb_jmp_cache_record_deps(CPUJumpCache *jc, vaddr pc,
+                                             unsigned int hash,
+                                             const TranslationBlock *tb)
+{
+    CPUJumpCacheDeps *deps = jc->deps;
+    const TranslationUnitPages *desc;
+    vaddr entry_page = pc & TARGET_PAGE_MASK;
+
+    if (!deps || !(desc = TB_TU_PAGES(tb))) {
+        return;
+    }
+    /* Entry and next page are covered by normal TB invalidation. For every
+     * other dependency, track the entire destination bucket in both caches.
+     * Collisions and overwritten entries can only add buckets to flush. */
+    QEMU_BUILD_BUG_ON(TB_JMP_PAGE_BUCKETS != 64);
+    uint64_t bucket = UINT64_C(1) << (hash >> TB_JMP_PAGE_BITS);
+
+    for (unsigned i = 0; i < TRANSLATION_UNIT_MAX_PAGES; i++) {
+        uint64_t packed = desc->pages[i].vp_phys_hi;
+
+        if (packed == UINT64_MAX) {
+            break;
+        }
+        vaddr page = tu_page_desc_vp(packed);
+
+        if (page != entry_page && page != entry_page + TARGET_PAGE_SIZE) {
+            deps->buckets[tb_jmp_cache_dep_slot(page)] |= bucket;
+            deps->used = true;
+        }
+    }
+}
+#endif
+
 static inline void tb_jmp_cache_insert(CPUState *cpu, vaddr pc,
                                        bool pcrel, TranslationBlock *tb)
 {
@@ -229,8 +272,13 @@ static inline void tb_jmp_cache_insert(CPUState *cpu, vaddr pc,
     }
 #endif
     unsigned int hash = tb_jmp_cache_hash(pc);
-    CPUJumpCacheEntry *entry = &cpu->tb_jmp_cache->array[hash];
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    CPUJumpCacheEntry *entry = &jc->array[hash];
 
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    /* The vCPU records dependencies before publishing either jump entry. */
+    tb_jmp_cache_record_deps(jc, pc, hash, tb);
+#endif
     latx_njc_insert(cpu, hash, pc, tb);
 
 #ifdef LATX_PCREL
@@ -265,10 +313,22 @@ static inline void tb_jmp_cache_invalidate_current(CPUState *cpu, vaddr pc,
     latx_njc_invalidate(cpu, hash, pc, tb);
 }
 
+static inline void tb_jmp_cache_reset_deps(CPUState *cpu, CPUJumpCache *jc)
+{
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    /* A remote invalidator must not erase a dependency being published.
+     * Keeping stale bits after a remote clear is conservative. */
+    if (cpu == current_cpu && jc->deps && jc->deps->used) {
+        memset(jc->deps, 0, sizeof(*jc->deps));
+    }
+#endif
+}
+
 static inline void tb_jmp_cache_flush_current(CPUState *cpu)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
 
+    tb_jmp_cache_reset_deps(cpu, jc);
     memset(jc->array, 0,
            latx_jmp_cache_size() * sizeof(jc->array[0]));
     latx_njc_flush_all(cpu);
@@ -291,6 +351,21 @@ static inline void tb_jmp_cache_flush_page_current(CPUState *cpu,
         i0 = latx_njc_hash_page(cpu, page_addr);
         memset(&latx_jc->array[i0], 0,
                TB_JMP_PAGE_SIZE * sizeof(latx_jc->array[0]));
+    }
+}
+
+static inline void tb_jmp_cache_flush_bucket_current(CPUState *cpu,
+                                                     unsigned int bucket)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    unsigned int start = bucket * TB_JMP_PAGE_SIZE;
+
+    assert(latx_jmp_cache_hash_mode() == LATX_JMP_CACHE_HASH_PAGE);
+    memset(&jc->array[start], 0, TB_JMP_PAGE_SIZE * sizeof(jc->array[0]));
+    if (cpu->latx_njc_cache) {
+        LatxNJC *njc = cpu->latx_njc_cache;
+
+        memset(&njc->array[start], 0, TB_JMP_PAGE_SIZE * sizeof(njc->array[0]));
     }
 }
 #endif
@@ -317,17 +392,6 @@ static inline void tb_jmp_cache_flush_all(CPUState *cpu)
 #endif
     tb_jmp_cache_flush_current(cpu);
 }
-
-#ifdef CONFIG_SOFTMMU
-static inline void tb_jmp_cache_flush_page(CPUState *cpu, vaddr page)
-{
-    if (option_pcid_cache) {
-        latx_pcid_jump_flush_page(cpu, page);
-        return;
-    }
-    tb_jmp_cache_flush_page_current(cpu, page);
-}
-#endif
 
 static inline
 uint32_t tb_hash_func(tb_page_addr_t phys_pc, vaddr pc,

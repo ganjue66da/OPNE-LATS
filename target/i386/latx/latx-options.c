@@ -2455,7 +2455,8 @@ void latxs_options_init2(void)
     latx_options_printf("[LATX-SYS] jmp cache inline = %s\n",
             option_intb_njc_inline ? "on" : "off");
     latx_options_printf("[LATX-SYS] jmp cache TLB flush = %s\n",
-            jmp_cache_needs_full_flush() ? "all" : "page");
+            latx_jmp_cache_hash_mode() == LATX_JMP_CACHE_HASH_PAGE ?
+            "page" : "all");
 }
 
 extern void tcg_region_get_info(size_t *size, int *n_mtcc, int *mtcc_n);

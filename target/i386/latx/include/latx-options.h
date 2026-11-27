@@ -467,14 +467,6 @@ static inline bool tucp_fast_needs_pages_desc(void)
              TUCPFAST_FSHT_CHECK | TUCPFAST_LOOKUP_CHECK));
 }
 
-/* TLB invalidation cannot clear a page bucket for a non-page hash, or
- * when cached TUs can depend on pages other than their entry page. */
-static inline bool jmp_cache_needs_full_flush(void)
-{
-    return latx_jmp_cache_hash_mode() != LATX_JMP_CACHE_HASH_PAGE ||
-           tucp_fast_needs_pages_desc();
-}
-
 static inline bool tucp_fast_fsht_check(void)
 {
     /* FSHT hits refill NJC: every TU with a descriptor must be checked
