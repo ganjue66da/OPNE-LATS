@@ -58,6 +58,8 @@
 #include <time.h>
 #include <unistd.h>
 
+bool latxs_aot_native_published;
+
 #ifdef CONFIG_LATX_TU
 /* An invalid entry has canonical guest registers. A local branch to the
  * first instruction could instead arrive with LLVM temporaries live. */
@@ -4124,6 +4126,11 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
         aot_request_tb_flush(cpu, mtcc_id, locked_phys_pc);
     }
 #endif
+    if (native_count) {
+        /* Keep this set across flushes: another vCPU may still be recovering
+         * from a native entry that was already linked. */
+        qatomic_store_release(&latxs_aot_native_published, true);
+    }
     for (int i = 0; i < tu_head->tb_count; i++) {
         tcg_tb_insert(curr_tb_vector[i]);
     }
