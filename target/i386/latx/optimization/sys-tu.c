@@ -2197,6 +2197,20 @@ static TranslationUnitPages *tu_build_pages_desc(TCGContext *tcg_ctx)
     return desc;
 }
 
+#ifdef CONFIG_SOFTMMU
+static bool tb_page_desc_intern_enabled;
+
+static void __attribute__((constructor)) tb_page_desc_intern_init(void)
+{
+    const char *value = getenv("LATS_TB_PAGE_DESC_INTERN");
+
+    /* Metadata is the limiting split-TB pool during large user workloads.
+     * Share only the immutable id-zero descriptor of ordinary one-page TBs;
+     * AOT and spanning TUs retain their private descriptors. */
+    tb_page_desc_intern_enabled = !value || !strcmp(value, "1");
+}
+#endif
+
 TranslationUnitPages *tb_build_pages_desc(TCGContext *tcg_ctx,
                                            const TranslationBlock *tb)
 {
@@ -2207,6 +2221,15 @@ TranslationUnitPages *tb_build_pages_desc(TCGContext *tcg_ctx,
     if (tb_page_addr1(tb) != (tb_page_addr_t)-1) {
         nr_pages++;
     }
+#ifdef CONFIG_SOFTMMU
+    if (option_tiered && tb_page_desc_intern_enabled && nr_pages == 1) {
+        uint64_t vp = tb->pc & TARGET_PAGE_MASK;
+        uint64_t pp = tb_page_addr0(tb) & TARGET_PAGE_MASK;
+
+        return region_intern_tb_page(tcg_ctx, tu_page_desc_pack_vp(vp, pp),
+                                     tb_cal_page_addr_mix(vp, pp));
+    }
+#endif
 
     desc = region_alloc_tu_pages(tcg_ctx);
     if (!desc) {

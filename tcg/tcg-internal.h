@@ -38,6 +38,10 @@ TranslationBlock *region_alloc_tb(TCGContext *s, bool full, bool tu_link);
 #ifdef CONFIG_LATX_TU
 typedef struct TranslationUnitPages TranslationUnitPages;
 TranslationUnitPages *region_alloc_tu_pages(TCGContext *s);
+#ifdef CONFIG_SOFTMMU
+TranslationUnitPages *region_intern_tb_page(TCGContext *s,
+                                            uint64_t vp_phys_hi, uint64_t mix);
+#endif
 TranslationBlock **region_alloc_tu_members(TCGContext *s, size_t count);
 #endif
 void region_reset_tb(uint32_t mtcc);

@@ -979,6 +979,54 @@ TranslationUnitPages *region_alloc_tu_pages(TCGContext *s)
     return region_alloc_tb_slot(s, sizeof(struct TUPagesAlign));
 }
 
+#ifdef CONFIG_SOFTMMU
+/* Sharing is limited to immutable id-zero descriptors for ordinary 1-page
+ * TBs. The complete virtual/physical pair is the key. An address-space
+ * switch does not invalidate this value; reusing the pool storage does. */
+#define TB_PAGE_DESC_CACHE_SIZE 512
+static uint64_t tb_page_desc_epoch[MTCC_NR];
+static __thread struct {
+    uint64_t epoch;
+    uint32_t mtcc;
+    TranslationUnitPages *slot[TB_PAGE_DESC_CACHE_SIZE];
+} tb_page_desc_cache;
+
+TranslationUnitPages *region_intern_tb_page(TCGContext *s,
+                                          uint64_t vp_phys_hi, uint64_t mix)
+{
+    unsigned mtcc = s->mtcc_id;
+    uint64_t epoch = qatomic_read(&tb_page_desc_epoch[mtcc]);
+    /* The low bits of mix carry the first 28 bits of the physical page. */
+    uint64_t key = (vp_phys_hi >> TU_PAGE_DESC_PAGE_BITS) ^ mix;
+    unsigned idx = (key * UINT64_C(0x9e3779b97f4a7c15)) >> 55;
+    TranslationUnitPages *desc;
+
+    if (tb_page_desc_cache.epoch != epoch || tb_page_desc_cache.mtcc != mtcc) {
+        memset(tb_page_desc_cache.slot, 0, sizeof(tb_page_desc_cache.slot));
+        tb_page_desc_cache.epoch = epoch;
+        tb_page_desc_cache.mtcc = mtcc;
+    }
+    desc = tb_page_desc_cache.slot[idx];
+    if (desc && desc->pages[0].vp_phys_hi == vp_phys_hi &&
+                desc->pages[0].mix == mix) {
+        return desc;
+    }
+    desc = region_alloc_tu_pages(s);
+    if (!desc) {
+        return NULL;
+    }
+    memset(desc, 0xff, sizeof(*desc));
+    desc->id = 0;
+    desc->hras_members = NULL;
+    desc->hras_member_count = 0;
+    desc->native = NULL;
+    desc->pages[0].vp_phys_hi = vp_phys_hi;
+    desc->pages[0].mix = mix;
+    tb_page_desc_cache.slot[idx] = desc;
+    return desc;
+}
+#endif
+
 TranslationBlock **region_alloc_tu_members(TCGContext *s, size_t count)
 {
     size_t bytes = QEMU_ALIGN_UP(count * sizeof(TranslationBlock *),
@@ -992,6 +1040,11 @@ void region_reset_tb(uint32_t mtcc)
 {
     g_assert(qemu_icache_linesize > 0);
     qatomic_set(&region.tb_gen_offset[mtcc], qemu_icache_linesize);
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+    /* Reset under the existing region quiescence contract. The next
+     * access must discard this MTCC's pointers before dereferencing any. */
+    qatomic_inc(&tb_page_desc_epoch[mtcc]);
+#endif
 }
 
 static bool alloc_search_buffer(size_t size)
