@@ -485,7 +485,19 @@ static void latxs_sys_eob_prepare(SysEOBContext *ctx, IR1_INST *pir1)
 static void latxs_sys_eob_update_eip(SysEOBContext *ctx, IR1_INST *pir1)
 {
     ADDRX next_eip = ir1_addr_next(pir1);
-    if (option_lazypc && !ctx->link_indir) {
+    bool record_next = !ctx->link_indir;
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    /* A spanning instruction that falls through uses the indirect lookup
+     * for dispatch, but its next PC is known. Keep that edge in the hot
+     * graph so the instruction and the backedge can share one TU. */
+    if (option_tiered && cp_tu() && cp_tu_pages() && ctx->can_link &&
+        ctx->td->sys_eob_use_fsht && !ctx->tb->cs_base &&
+        (ctx->tb->flags & HF_CPL_MASK) == HF_CPL_MASK &&
+        tb_page_addr1(ctx->tb) != -1 && latxs_ir1_is_cross_page(pir1)) {
+        record_next = true;
+    }
+#endif
+    if (option_lazypc && record_next) {
         ctx->tb->next_pc[0] = next_eip;
     }
     /* SYSCALL applies FMASK before the single-step trap is tested. */

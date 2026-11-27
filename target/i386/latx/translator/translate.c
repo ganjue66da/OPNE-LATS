@@ -24,6 +24,9 @@
 #include "latx-sys-tr-sse42.h"
 #include "latx-sys-tr-ssse3.h"
 #include "tcg/tcg-internal.h"
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+#include "latx-tiered.h"
+#endif
 
 bool ir1_need_calculate_cf(IR1_INST *ir1)
 {
@@ -1397,6 +1400,7 @@ static void latxs_tb_set_jmp_target(TranslationBlock *tb,
             void *entry = latxs_external_tu_stub(tb, n, (void *)target_ptr);
             if (entry) {
                 __latxs_tb_set_jmp_target(tb, n, entry, false);
+                latxs_tier_link(tb, next_tb);
             }
             return;
         }
@@ -1420,6 +1424,9 @@ static void latxs_tb_set_jmp_target(TranslationBlock *tb,
          * removes only the redundant TUCHECK, not interrupt handling. */
         __latxs_tb_set_jmp_target(tb, n, (void *)target_ptr,
                 use_cp_label);
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+        latxs_tier_link(tb, next_tb);
+#endif
     }
 }
 

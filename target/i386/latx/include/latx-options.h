@@ -207,6 +207,12 @@ extern int option_page_pcrel;
 extern int option_staticcs;
 extern int option_sys_aot;
 extern int option_aot_save;
+extern int option_aot_ijmp;
+extern int option_tiered;
+extern int option_aot_hot;
+extern int option_aot_hot_layout;
+extern bool option_aot_hot_lookup;
+extern unsigned option_aot_coverage;
 extern int option_aot_fork;
 extern int option_wait_aot;
 extern int option_aot_load;
@@ -247,6 +253,12 @@ static inline bool aot_tu_enabled(void)
 #endif
 }
 
+/* The dispatcher gives ready online promotions priority over disk lookup. */
+static inline bool aot_hot_tu_lookup_enabled(void)
+{
+    return option_aot_hot_lookup;
+}
+
 static inline bool tu_runtime_enabled(void)
 {
 #ifdef CONFIG_LATX_TU
@@ -263,6 +275,17 @@ static inline bool aot_cross_page_tu_enabled(void)
 #else
     return false;
 #endif
+}
+
+static inline bool aot_hot_region_save_enabled(void)
+{
+    return option_aot_save && option_tiered && option_aot_hot &&
+           !option_llvm_aot && aot_cross_page_tu_enabled();
+}
+
+static inline bool aot_hot_coverage_enabled(void)
+{
+    return aot_hot_region_save_enabled() && option_aot_coverage;
 }
 
 static inline bool aot_user_cache_enabled(void)

@@ -48,3 +48,24 @@ if have_system and 'CONFIG_LATX_TU' in config_host
   test('test-tb-collision-tu-pages', python,
        args: files('test-tb-collision-tu-pages.py'), suite: ['unit'])
 endif
+
+# The system-mode hotspot policy is independent of the execution backend.
+hotness = executable('test-latx-hotness',
+  files('../unit/test-latx-hotness.c', '../../target/i386/latx/hotness.c'),
+  include_directories: include_directories('../../target/i386/latx/include'),
+  build_by_default: false)
+test('test-latx-hotness', hotness, suite: ['unit', 'latx-hotness'], timeout: 30)
+
+hot_code = executable('test-latx-hot-code', files('../unit/test-latx-hot-code.c'),
+  include_directories: include_directories('../../target/i386/latx/include'),
+  build_by_default: false)
+test('test-latx-hot-code', hot_code, suite: ['unit', 'latx-hotness'], timeout: 30)
+
+# Execute the production tiering boundaries without starting a guest VM.
+foreach case : ['test-counter-dispatch',
+                'test-tier-admission', 'test-run-spec', 'test-graph-frequency',
+                'test-live-successor',
+                'test-sampling-window', 'test-sampling-admission']
+  test(case, python, args: files('../tcg/i386/latx-hotness/' + case + '.py'),
+       suite: ['unit', 'latx-hotness'], timeout: 30)
+endforeach

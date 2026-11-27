@@ -187,6 +187,12 @@ void tu_push_back(TranslationBlock *tb);
 TranslationBlock *tu_gen_code(CPUState *cpu, target_ulong pc,
                               target_ulong cs_base, uint32_t flags,
                               int cflags);
+typedef struct LatxsHotRecipe LatxsHotRecipe;
+TranslationBlock *tu_gen_code_static_tier(CPUState *cpu, target_ulong pc,
+        target_ulong cs_base, uint32_t flags, int cflags);
+TranslationBlock *tu_gen_code_hot(CPUState *cpu, target_ulong pc,
+        target_ulong cs_base, uint32_t flags, int cflags,
+        const LatxsHotRecipe *recipe);
 int translate_tu(CPUState *cpu, uint32 tb_num_in_tu,
                  TranslationBlock **tb_list);
 TranslationUnitPages *tb_build_pages_desc(TCGContext *tcg_ctx,

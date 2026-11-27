@@ -404,6 +404,16 @@ struct TranslationBlock {
         uint16_t pcoffset;
     } ptn;
     uint8_t bool_flags;
+    bool quicktrans; /* Runtime provenance for optional cold translators. */
+    bool tier_hot;
+#ifdef CONFIG_SOFTMMU
+    /* A saved ordinary block has TU storage but can still be promoted. */
+    bool tier_aot_cold;
+    /* QT remaining executions, native TB save samples, or hot TU frequency. */
+    uint32_t tier_exec_count;
+    uint16_t tier_counter_offset; /* Patchable ANDI immediate, or invalid. */
+    uint16_t tier_counter_start, tier_counter_end; /* Entry gate / counter stub offset. */
+#endif
     uint8_t opt_mmio_type;
 #define PTN_EFLAG_TYPE_INVALID  0
 #define PTN_EFLAG_TYPE_X86SUB   1
@@ -530,6 +540,17 @@ static inline bool tb_is_lookup_private(const TranslationBlock *tb)
 {
     return (tb_is_tu(tb) || tcg_tb_has_private_s_data(tb)) &&
         qatomic_read(&tb->s_data->tu_tb_mode) == TU_TB_MODE_PRIVATE;
+}
+
+/* Both recorded heat classes use the same generated exit layout. */
+static inline bool latxs_tu_full_tier(const TranslationBlock *tb)
+{
+#ifdef CONFIG_SOFTMMU
+    if (tb->tier_aot_cold) {
+        return true;
+    }
+#endif
+    return qatomic_read(&tb->tier_hot);
 }
 
 static inline uintptr_t tb_tu_identity(const TranslationBlock *tb)

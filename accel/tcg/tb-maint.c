@@ -37,6 +37,9 @@
 #endif
 #include "latx/include/latx-ras.h"
 #include "latx/include/latx-config.h"
+#ifdef CONFIG_SOFTMMU
+#include "latx/include/latx-hotness-sys.h"
+#endif
 #include "latx/include/latx-options.h"
 #include "latx/include/latx-shadow-htable.h"
 #include "latx/include/latx-misc.h"
@@ -1144,6 +1147,9 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
         qht_reset_size(&tb_ctx.htable[i], tb_htable_initial_capacity());
     }
     flaged_shadow_htable_reset();
+#ifdef CONFIG_SOFTMMU
+    latxs_hot_flush();
+#endif
     tb_remove_all();
 
     tcg_region_reset_all();
@@ -1199,6 +1205,9 @@ static void do_tb_flush_mtcc(CPUState *cpu, run_on_cpu_data data)
 
     qht_reset_size(&tb_ctx.htable[mtcc_id], tb_htable_initial_capacity());
     flaged_shadow_htable_reset_mtcc(mtcc_id);
+#ifdef CONFIG_SOFTMMU
+    latxs_hot_flush();
+#endif
 #if !defined(CONFIG_USER_ONLY)
     tb_remove_mtcc(mtcc_id);
 #endif
@@ -1428,6 +1437,10 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     latxs_ras_unlink_target_locked(tb);
     qemu_spin_unlock(&tb->jmp_lock);
 
+#ifdef CONFIG_SOFTMMU
+    latxs_hot_invalidate(tb);
+#endif
+
     /* CF_INVALID must be visible before either jump cache is cleared. */
     tb_jmp_cache_inval_tb(tb);
 
@@ -1516,6 +1529,17 @@ void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr)
         do_tb_phys_invalidate(tb, false);
     }
 }
+
+#ifdef CONFIG_SOFTMMU
+void tb_phys_invalidate_for_promotion(TranslationBlock *tb)
+{
+    assert(cpu_in_exclusive_context(current_cpu));
+    assert(tb_page_addr0(tb) != (tb_page_addr_t)-1);
+    tb_lock_pages(tb);
+    do_tb_phys_invalidate(tb, true);
+    tb_unlock_pages(tb);
+}
+#endif
 
 /*
  * Add a new TB and link it to the physical page tables.

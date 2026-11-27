@@ -71,6 +71,8 @@ i386_ss.add(files(
   'aot-verify-mode.c'
 ))
 
+i386_ss.add(when: 'CONFIG_SOFTMMU', if_true: files('hotness.c', 'sys-hotness.c', 'sys-tiered.c'))
+
 i386_ss.add(capStone)
 
 subdir('ir1')

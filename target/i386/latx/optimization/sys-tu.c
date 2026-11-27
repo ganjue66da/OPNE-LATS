@@ -16,6 +16,9 @@
 #include "latx-tu.h"
 #include "latx-tu-page-lock.h"
 #include "latx-options.h"
+#ifdef CONFIG_SOFTMMU
+#include "latx-tiered.h"
+#endif
 #include "gpr-highbits-policy.h"
 #include "latx-misc.h"
 #include "latx-sys-flag-rdtn.h"
@@ -224,6 +227,14 @@ void tu_reset_tb(TranslationBlock *tb)
 //    tb->eflags_target_arg[2] = TB_JMP_RESET_OFFSET_INVALID;
 //#endif
     tb->bool_flags = OPT_BCC;
+    tb->quicktrans = false;
+    tb->tier_hot = false;
+#ifdef CONFIG_SOFTMMU
+    tb->tier_aot_cold = false;
+    tb->tier_exec_count = 0;
+    tb->tier_counter_offset = TB_JMP_OFFSET_INVALID;
+    tb->tier_counter_start = tb->tier_counter_end = TB_JMP_OFFSET_INVALID;
+#endif
 #ifdef CONFIG_SOFTMMU
     if (can_do_hamt(lsenv->cpu_state)) {
         tb->bool_flags |= CAN_DO_HAMT;
@@ -697,7 +708,8 @@ static int tu_hras_complete_returns(CPUState *cpu, target_ulong cs_base,
 
 static inline int get_tu_queue(CPUState *cpu,
 		 target_ulong cs_base, uint32_t flags,
-		 int cflags, int max_insns, TranslationBlock **originals)
+		 int cflags, int max_insns, TranslationBlock **originals,
+                 bool fixed_members)
 {
     ADDRX ir1_next_pc, ir1_target_pc;
     TranslationBlock** tb_list = tu_data->tb_list;
@@ -705,13 +717,16 @@ static inline int get_tu_queue(CPUState *cpu,
     TranslationBlock *next_tb, *target_tb, *tb;
     int is_cross_page = 0;
     bool tu_page_gen_tb = false;
-    uint32_t max_tb = cp_tu_pages() ? MAX_TB_IN_TS : MAX_TB_IN_TU;
+    uint32_t max_tb = fixed_members ? 0 :
+        (cp_tu_pages() ? MAX_TB_IN_TS : MAX_TB_IN_TU);
     bool hras_returns = originals != NULL;
 
     uint32_t returns_scanned = 0;
     int result;
 
-    if (cp_tu_pages()) tu_pages_init();
+    if (!fixed_members && cp_tu_pages()) {
+        tu_pages_init();
+    }
     if (hras_returns) {
         memset(originals, 0, MAX_TB_IN_TS * sizeof(*originals));
         result = tu_hras_complete_returns(cpu, cs_base, flags, cflags,
@@ -725,12 +740,12 @@ static inline int get_tu_queue(CPUState *cpu,
     for (int i = 0; i < *tb_num_in_tu; i++) {
 
         /* limit the number of TB in one page */
-        if (!cp_tu_pages() && *tb_num_in_tu >= MAX_TB_IN_TU &&
+        if (!fixed_members && !cp_tu_pages() && *tb_num_in_tu >= MAX_TB_IN_TU &&
             !hras_returns) {
             break;
         }
         /* limit the total number of TB in all pages */
-        if (*tb_num_in_tu >= MAX_TB_IN_TS && !hras_returns) {
+        if (!fixed_members && *tb_num_in_tu >= MAX_TB_IN_TS && !hras_returns) {
             break;
         }
 
@@ -744,9 +759,9 @@ static inline int get_tu_queue(CPUState *cpu,
             /* Jcc next tb should be translated without checking */
             is_cross_page = 0;
             lsassert(ir1_next_pc);
-            if (get_page(tb->pc) == get_page(ir1_next_pc) ||
+            if (fixed_members || get_page(tb->pc) == get_page(ir1_next_pc) ||
                 tu_cross_page_enabled()) {
-                if (cp_tu_pages()) {
+                if (!fixed_members && cp_tu_pages()) {
                     tu_page_gen_tb = tu_pages_append(get_page(ir1_next_pc));
                     tu_page_gen_tb = tu_page_gen_tb && page_valid(cpu, ir1_next_pc);
                 }
@@ -805,9 +820,9 @@ static inline int get_tu_queue(CPUState *cpu,
             is_cross_page = 0;
             lsassert(ir1_target_pc);
             /* Jcc target tb should not be translated if the distance is too far */
-            if (get_page(tb->pc) == get_page(ir1_target_pc) ||
+            if (fixed_members || get_page(tb->pc) == get_page(ir1_target_pc) ||
                 tu_cross_page_enabled()) {
-                if (cp_tu_pages()) {
+                if (!fixed_members && cp_tu_pages()) {
                     tu_page_gen_tb = tu_pages_append(get_page(ir1_target_pc));
                     tu_page_gen_tb = tu_page_gen_tb && page_valid(cpu, ir1_target_pc);
                 }
@@ -866,11 +881,11 @@ static inline int get_tu_queue(CPUState *cpu,
             break;
         case IR1_TYPE_JUMP:
             /* JMP target tb should not be translated if the distance is too far */
-            if (get_page(tb->pc) == get_page(ir1_target_pc) ||
+            if (fixed_members || get_page(tb->pc) == get_page(ir1_target_pc) ||
                 /* target page is already being translated here */
                 (cp_tu() && cp_tu_pages() && tu_pages_find(ir1_target_pc) >= 0))
             {
-                if (cp_tu_pages()) {
+                if (!fixed_members && cp_tu_pages()) {
                     tu_page_gen_tb = tu_pages_append(get_page(ir1_target_pc));
                 }
                 TranslationBlock *original = NULL;
@@ -883,7 +898,7 @@ static inline int get_tu_queue(CPUState *cpu,
                                                            target_tb, ir1_target_pc);
                     }
                 }
-                //if (get_page(tb->pc) == get_page(ir1_target_pc) && !target_tb) {
+                //if (fixed_members || get_page(tb->pc) == get_page(ir1_target_pc) && !target_tb) {
                 if (!target_tb || (option_tu_hras_opt_copy && original)) {
                     if (*tb_num_in_tu < max_tb &&
                         (!cp_tu_pages() || tu_page_gen_tb)) {
@@ -929,8 +944,8 @@ static inline int get_tu_queue(CPUState *cpu,
         case IR1_TYPE_NORMAL:
         case IR1_TYPE_SYSCALL:
             lsassert(ir1_next_pc);
-            if (get_page(tb->pc) == get_page(ir1_next_pc)) {
-                if (cp_tu_pages()) {
+            if (fixed_members || get_page(tb->pc) == get_page(ir1_next_pc)) {
+                if (!fixed_members && cp_tu_pages()) {
                     tu_page_gen_tb = tu_pages_append(get_page(ir1_next_pc));
                 }
                 TranslationBlock *original = NULL;
@@ -993,7 +1008,8 @@ static __attribute__((noinline)) int get_tu_queue_hras(CPUState *cpu,
 {
     TranslationBlock *originals[MAX_TB_IN_TS];
 
-    return get_tu_queue(cpu, cs_base, flags, cflags, max_insns, originals);
+    return get_tu_queue(cpu, cs_base, flags, cflags, max_insns,
+                        originals, false);
 }
 
 void solve_tb_overlap(uint tb_num_in_tu,
@@ -1402,7 +1418,8 @@ static TranslationBlock *tb_explore(CPUState *cpu,
         (flags & HF_CPL_MASK) == HF_CPL_MASK && !cs_base) {
         *result = get_tu_queue_hras(cpu, cs_base, flags, cflags, max_insns);
     } else {
-        *result = get_tu_queue(cpu, cs_base, flags, cflags, max_insns, NULL);
+        *result = get_tu_queue(cpu, cs_base, flags, cflags, max_insns,
+                               NULL, false);
     }
     if (*result != TU_EXPLORE_OK) {
         return NULL;
@@ -2341,11 +2358,115 @@ void tu_generation_reset_ids(void)
     qatomic_set(&tu_pages_next_id, 1);
 }
 
-TranslationBlock *tu_gen_code(CPUState *cpu,
+#ifdef CONFIG_SOFTMMU
+static TranslationBlock *tb_explore_members(CPUState *cpu, target_ulong pc,
+        target_ulong cs_base, uint32_t flags, int cflags,
+        const LatxsHotRecipe *hot, int *result)
+{
+    TranslationBlock *entry = NULL;
+    *result = TU_EXPLORE_FALLBACK;
+    /* This path can recreate a serialized AOT TU larger than the normal JIT
+     * exploration budget, but never exceeds the shared translation arrays. */
+    if (!hot->count || hot->count > MAX_TB_IN_AOT_TU) return NULL;
+    tcg_ctx = tcg_ctx_mtcc[curr_mtcc(cpu->env_ptr)];
+    tcg_ctx->pre_locked_page0 = tcg_ctx->pre_locked_page1 = -1;
+    if (!cp_tu_pages()) {
+        target_ulong page = get_page(hot->members[0].pc);
+        for (unsigned i = 0; i < hot->count; i++) {
+            const LatxsHotMember *m = &hot->members[i];
+            if (get_page(m->pc) != page ||
+                    m->size > TARGET_PAGE_SIZE - (m->pc & ~TARGET_PAGE_MASK)) {
+                return NULL;
+            }
+        }
+        void *host;
+        tb_page_addr_t pp = get_page_addr_code_hostp(cpu->env_ptr,
+                hot->members[0].pc, &host);
+        if (pp == (tb_page_addr_t)-1) return NULL;
+#ifdef CONFIG_SOFTMMU
+        tlb_protect_code(pp);
+#endif
+        if (tb_trylock_page0(pp)) tb_lock_page0(pp);
+        tcg_ctx->pre_locked_page0 = pp;
+    }
+
+    for (unsigned i = 0; i < hot->count; i++) {
+        const LatxsHotMember *m = &hot->members[i];
+        TranslationBlock *tb = tb_create(cpu, m->pc, cs_base, flags, cflags,
+                m->icount, m->pc == pc, TU_TB_START_NORMAL, NULL, result);
+        if (!tb || *result != TU_EXPLORE_OK) return NULL;
+        /* tb_create holds the current code-page locks. Check before any
+         * publication, including races with another translator. */
+        TranslationBlock *existing = tb_htable_lookup_noexit(cpu, m->pc,
+                cs_base, flags, cflags);
+        /* Only a previously owner-local member may keep an unrelated
+         * canonical translation. It still needs the same source bytes. */
+        if (existing && (!hot || !hot->members[i].owner_local || m->pc == pc)) {
+            if (m->pc == pc) {
+                *result = TU_EXPLORE_EXISTED;
+                tb_unlock_ctx_pages(1);
+                tu_reset_explore_state();
+                return existing;
+            }
+            *result = TU_EXPLORE_FALLBACK;
+            return NULL;
+        }
+        if (tb->size != m->size || tb->icount != m->icount) {
+            *result = TU_EXPLORE_FALLBACK;
+            return NULL;
+        }
+#ifdef CONFIG_SOFTMMU
+        if (hot) {
+            const LatxsHotMember *h = &hot->members[i];
+            if (!latx_hot_code_mapping(tb->pc, tb->size,
+                    h->phys_pc, h->phys_page1,
+                    tb_page_addr0(tb), tb_page_addr1(tb)) ||
+                latx_hot_code_hash(qemu_ram_addr_to_host(h->phys_pc),
+                    h->phys_page1 == UINT64_MAX ? NULL :
+                        qemu_ram_addr_to_host(h->phys_page1),
+                    tb->pc, tb->size) != h->code_hash) {
+                *result = TU_EXPLORE_FALLBACK;
+                return NULL;
+            }
+            tb->tier_hot = true;
+            tb->tier_exec_count = h->executions;
+            memcpy(tb->next_pc, h->next_pc, sizeof(tb->next_pc));
+        }
+#endif
+        tu_push_back(tb);
+        /* tb_create already recorded/locked the page. Fixed AOT membership
+         * is bounded above; the JIT per-page exploration limit does not apply. */
+        tu_pages_tb_add(tb);
+        if (m->pc == pc) entry = tb;
+    }
+    if (!entry) {
+        *result = TU_EXPLORE_FALLBACK;
+        return NULL;
+    }
+    *result = get_tu_queue(cpu, cs_base, flags, cflags,
+                          get_max_insns(cflags), NULL, true);
+    if (*result != TU_EXPLORE_OK) return NULL;
+    qsort(tu_data->tb_list, tu_data->tb_num, sizeof(TranslationBlock *),
+          tb_sort_cmp);
+#ifndef CONFIG_LATX_PROFILER
+    solve_tb_overlap(tu_data->tb_num, tu_data->tb_list, get_max_insns(cflags));
+#endif
+    tu_optimize_ir1(cpu, tu_data->tb_list, tu_data->tb_num,
+                   cs_base, flags, cflags);
+    return entry;
+}
+
+#endif
+
+static TranslationBlock *tu_gen_code_internal(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
-                              uint32_t flags, int cflags)
+                              uint32_t flags, int cflags,
+                              const LatxsHotRecipe *hot, bool static_tier)
 {
     int explore_result;
+#ifdef CONFIG_SOFTMMU
+    uint64_t tier_start = latxs_tier_now();
+#endif
     /* TODO: profilea support */
     assert_memory_lock();
     lsenv->tr_data->is_tu_mode = 1;
@@ -2358,7 +2479,11 @@ re_translate:
         tu_do_tb_flush(cpu); /* never return */
         g_assert_not_reached();
     }
-    entry = tb_explore(cpu, pc, cs_base, flags, cflags, &explore_result);
+#ifdef CONFIG_SOFTMMU
+    entry = hot ? tb_explore_members(cpu, pc, cs_base, flags, cflags,
+                                     hot, &explore_result) :
+#endif
+        tb_explore(cpu, pc, cs_base, flags, cflags, &explore_result);
     if (explore_result == TU_EXPLORE_NEED_PROTECT) {
         if (!tu_page_lock_snapshot_retry()) {
             explore_result = TU_EXPLORE_FALLBACK;
@@ -2404,6 +2529,13 @@ re_translate:
         }
     }
 
+#ifdef CONFIG_SOFTMMU
+    if (static_tier) {
+        for (unsigned i = 0; i < *tb_num_in_tu; i++) {
+            tb_list[i]->tier_hot = true;
+        }
+    }
+#endif
     /* Member allocation may have switched the active code region. */
     latxs_tr_sync_region_offset(tcg_ctx->mtcc_id);
     int translate_result =
@@ -2423,6 +2555,20 @@ re_translate:
     if (option_tu_hras) {
         tu_build_hras_members(tb_list, *tb_num_in_tu);
     }
+#ifdef CONFIG_SOFTMMU
+    if (tier_start && !in_aot_translate &&
+        (flags & HF_CPL_MASK) == HF_CPL_MASK) {
+        unsigned insns = 0, bytes = 0;
+        for (unsigned i = 0; i < *tb_num_in_tu; i++) {
+            insns += tb_list[i]->icount;
+            bytes += tb_list[i]->ir2_num * 4;
+        }
+        LatxsTierBackend backend = static_tier ?
+            LATXS_TIER_NATIVE_STATIC_TU : LATXS_TIER_NATIVE_TU;
+        latxs_tier_record(backend, *tb_num_in_tu, insns, bytes,
+                          latxs_tier_now() - tier_start);
+    }
+#endif
     TranslationBlock *published = register_tu(cpu, entry, *tb_num_in_tu,
                                               tb_list);
     latxs_ghbr_stats_commit();
@@ -2458,6 +2604,32 @@ fallback_to_tb:
     }
     return entry;
 }
+
+TranslationBlock *tu_gen_code(CPUState *cpu, target_ulong pc,
+        target_ulong cs_base, uint32_t flags, int cflags)
+{
+    return tu_gen_code_internal(cpu, pc, cs_base, flags, cflags, NULL, false);
+}
+
+#ifdef CONFIG_SOFTMMU
+TranslationBlock *tu_gen_code_static_tier(CPUState *cpu, target_ulong pc,
+        target_ulong cs_base, uint32_t flags, int cflags)
+{
+    return tu_gen_code_internal(cpu, pc, cs_base, flags, cflags, NULL, true);
+}
+
+TranslationBlock *tu_gen_code_hot(CPUState *cpu, target_ulong pc,
+        target_ulong cs_base, uint32_t flags, int cflags,
+        const LatxsHotRecipe *recipe)
+{
+    g_assert(recipe->count && recipe->count <= LATX_HOT_MEMBERS);
+    uint64_t start = latxs_tier_now();
+    TranslationBlock *tb = tu_gen_code_internal(cpu, pc, cs_base, flags,
+                                                cflags, recipe, false);
+    latxs_tier_promoted(tb, recipe, latxs_tier_now() - start);
+    return tb;
+}
+#endif
 
 bool tb_is_in_tb_list(TranslationBlock *target_tb)
 {

@@ -2196,6 +2196,10 @@ struct ArchCPU {
     int32_t hv_max_vps;
 
     bool xen_vapic;
+#ifdef CONFIG_SOFTMMU
+    /* Private runtime state; preserve all existing CPU/env field offsets. */
+    struct LatxHotCPU *latx_hotness;
+#endif
 };
 
 

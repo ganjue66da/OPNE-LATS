@@ -947,7 +947,8 @@ TranslationBlock *region_alloc_tb(TCGContext *s, bool full, bool tu_link)
     !defined(CONFIG_LATX_TCG_MODE) && !defined(CONFIG_TCG_REGION_TREE_ENABLE)
     QEMU_BUILD_BUG_ON(sizeof(TranslationBlock) > 384);
     QEMU_BUILD_BUG_ON(sizeof(struct TBFullAlign) > 512);
-    QEMU_BUILD_BUG_ON(sizeof(struct TBTULinkAlign) > 512);
+    /* Only optional direct/FSHT checks require this extension. */
+    QEMU_BUILD_BUG_ON(sizeof(struct TBTULinkAlign) > 576);
 #endif
 #ifdef CONFIG_LATX_TU
     QEMU_BUILD_BUG_ON(sizeof(struct separated_data) > 128);

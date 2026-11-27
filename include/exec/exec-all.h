@@ -581,6 +581,9 @@ void tb_invalidate_phys_addr(hwaddr addr);
 void tb_invalidate_phys_addr(AddressSpace *as, hwaddr addr, MemTxAttrs attrs);
 #endif
 void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr);
+#ifdef CONFIG_SOFTMMU
+void tb_phys_invalidate_for_promotion(TranslationBlock *tb);
+#endif
 #if defined(CONFIG_LATX_TU) && !defined(CONFIG_USER_ONLY)
 bool tb_register_native_source_pages(TranslationBlock *owner);
 #endif

@@ -14,6 +14,10 @@
 #include "translate.h"
 #include "hamt-ptw.h"
 #include "latx-config.h"
+#ifdef CONFIG_SOFTMMU
+#include "latx-tiered.h"
+#include "sys-aot.h"
+#endif
 #include "latx-sys-flag-rdtn.h"
 #include "latx-static-codes.h"
 #include "latx-tb-trace-sys.h"
@@ -249,6 +253,10 @@ int target_latxs_host(CPUState *cpu, TranslationBlock *tb,
     option_config_dump(tb->flags & 0x3);
 
     TRANSLATION_DATA *td = lsenv->tr_data;
+#ifdef CONFIG_SOFTMMU
+    uint64_t start = (tb->flags & HF_CPL_MASK) == HF_CPL_MASK &&
+                     !in_aot_translate ? latxs_tier_now() : 0;
+#endif
     latxs_tr_sys_init(tb, max_insns, code_highwater, host_pc);
     td->is_tu_mode = 0;
 
@@ -263,7 +271,14 @@ int target_latxs_host(CPUState *cpu, TranslationBlock *tb,
     /* perform flag reduction OR just set flag */
     latxs_flag_reduction(tb);
 
-    return latxs_tr_translate_tb(tb, search_size);
+    int size = latxs_tr_translate_tb(tb, search_size);
+#ifdef CONFIG_SOFTMMU
+    if (start && size > 0) {
+        latxs_tier_record(LATXS_TIER_NATIVE_TB, 1, tb->icount, size,
+                          latxs_tier_now() - start);
+    }
+#endif
+    return size;
 }
 
 void latxs_fix_after_excp_or_int(CPUState *cpu)

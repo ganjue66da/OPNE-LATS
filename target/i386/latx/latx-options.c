@@ -57,6 +57,11 @@ int option_tb_pcrel = 0;
 int option_page_pcrel = 0;
 int option_sys_aot;
 int option_aot_save;
+int option_tiered;
+int option_aot_hot;
+int option_aot_hot_layout;
+bool option_aot_hot_lookup;
+unsigned option_aot_coverage;
 int option_aot_fork = 0;
 int option_wait_aot = 0;
 int option_aot_load;
@@ -1011,6 +1016,10 @@ QemuOptsList qemu_latx_opts = {
             .type = QEMU_OPT_BOOL,
             .help = "load and save AOT TUs spanning multiple guest pages",
         }, {
+            .name = "tiered",
+            .type = QEMU_OPT_BOOL,
+            .help = "translate cold code as TBs and promote hot regions to TU",
+        }, {
             .name = "aotfork",
             .type = QEMU_OPT_BOOL,
             .help = "fork AOT cache saves on code-cache flush (default: off)",
@@ -1701,6 +1710,17 @@ void latx_parse_options(QemuOpts *opts)
             exit(1);
         }
     }
+    parse_options_bool("tiered", option_tiered);
+    if (option_tiered && !jit_tu_enabled()) {
+        error_report("tiered requires JIT TU support and tumode=jit/both");
+        exit(EXIT_FAILURE);
+    }
+#ifndef CONFIG_SOFTMMU
+    if (option_tiered) {
+        error_report("tiered is a system-mode option");
+        exit(EXIT_FAILURE);
+    }
+#endif
     parse_options_uint("tumaxtb", option_tu_max_tb);
     opt = qemu_opt_find(opts, "aottumaxtb");
     if (opt) {

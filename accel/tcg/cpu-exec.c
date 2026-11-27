@@ -56,6 +56,10 @@
 #include "latx/include/latx-options.h"
 #include "latx/include/latx-shadow-htable.h"
 #include "latx/include/latx-config.h"
+#ifdef CONFIG_SOFTMMU
+#include "latx/include/latx-hotness-sys.h"
+#include "latx/include/latx-tiered.h"
+#endif
 #include "latx/include/lsenv.h"
 #include "latx/include/latx-sys-mmio.h"
 #include "latx/include/latx-native-asm.h"
@@ -1046,13 +1050,24 @@ static TranslationBlock *latx_aot_translate_call_target(CPUState *cpu, vaddr pc,
         return NULL;
     }
     if (!tb) {
-        int do_tu = jit_tu_enabled() && (flags & HF_CPL_MASK) &&
-                    !(flags & HF_FORCE_TB_MODE);
-        if (do_tu && (tlb_rw_check(env, 1, pc + cs_base) || cpu_is_inhibit_irq(cpu))) {
-            do_tu = 0;
-        }
+        bool allow_tu = jit_tu_enabled() && (flags & HF_CPL_MASK) &&
+                        !(flags & HF_FORCE_TB_MODE) &&
+                        !tlb_rw_check(env, MMU_DATA_STORE, pc + cs_base) &&
+                        !cpu_is_inhibit_irq(cpu);
         mmap_lock();
-        tb = do_tu ? tu_gen_code(cpu, pc, cs_base, flags, cflags) :
+        LatxsHotRecipe hot_recipe;
+        hot_recipe.count = 0;
+        if (allow_tu && option_tiered) {
+            latxs_tier_take(cpu, pc, cs_base, flags, cflags, &hot_recipe);
+        }
+        bool do_tu = allow_tu && !option_tiered;
+        bool static_tier = allow_tu && option_tiered && !hot_recipe.count &&
+                           latxs_hot_static_tu(cpu, flags, cflags);
+        tb = hot_recipe.count ? tu_gen_code_hot(cpu, pc, cs_base, flags,
+                                                cflags, &hot_recipe) :
+             do_tu ? tu_gen_code(cpu, pc, cs_base, flags, cflags) :
+             static_tier ? tu_gen_code_static_tier(cpu, pc, cs_base, flags,
+                                                   cflags) :
                      tb_gen_code(cpu, pc, cs_base, flags, cflags);
         mmap_unlock();
         latx_aot_check_flush(cpu, mtcc, full, partial);
@@ -1541,6 +1556,9 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit,
     CPUArchState *env = cpu->env_ptr;
     uintptr_t ret = 0;
     TranslationBlock *last_tb;
+#ifdef CONFIG_SOFTMMU
+    bool sample_hot = false;
+#endif
     const void *tb_ptr = entry ? entry : itb->tc.ptr;
 
     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
@@ -1625,7 +1643,17 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit,
         ret = tcg_qemu_tb_exec[mtcc_id](env, tb_ptr);
     } else if (qemu_tcg_mode_2_lat()) {
         latxs_before_exec_tb(cpu, itb);
+#ifdef CONFIG_SOFTMMU
+        if (unlikely(latxs_hot_state(cpu))) {
+            latxs_hot_enter(cpu);
+        }
+#endif
         ret = tcg_qemu_tb_exec2[mtcc_id](tb_ptr, env);
+#ifdef CONFIG_SOFTMMU
+        if (unlikely(latxs_hot_state(cpu))) {
+            sample_hot = latxs_hot_leave(cpu);
+        }
+#endif
         latxs_after_exec_tb(cpu, itb);
     } else {
         assert(0);
@@ -1685,6 +1713,11 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit,
     }
 
     trace_exec_tb_exit(last_tb, *tb_exit);
+#ifdef CONFIG_SOFTMMU
+    if (unlikely(sample_hot || *tb_exit == LATX_HOT_COUNTER_EXIT)) {
+        latxs_hot_sample(cpu, itb, last_tb, *tb_exit, sample_hot);
+    }
+#endif
     if (last_tb) {
         if (last_tb->signal_unlink[0]) {
             signal_relink_jmp_target(last_tb, 0);
@@ -1776,6 +1809,11 @@ static inline void cpu_exec_exit(CPUState *cpu)
 
 static void cpu_exec_longjmp_cleanup(CPUState *cpu)
 {
+#ifdef CONFIG_SOFTMMU
+    if (unlikely(latxs_hot_state(cpu))) {
+        latxs_hot_abort(cpu);
+    }
+#endif
     /* A nonlocal exit can discard an LLVM host frame while its ordinary
      * callee runs. Its cached return must not reenter the discarded frame. */
     /* Non-buggy compilers preserve this; assert the correct value. */
@@ -2387,6 +2425,14 @@ static void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 
     trace_exec_tb(tb, pc);
     tb = cpu_tb_exec(cpu, tb, tb_exit, entry);
+#ifdef CONFIG_SOFTMMU
+    /* This per-invocation return tag cannot race another vCPU's counter.
+     * The stop preceded the first guest instruction and was sampled above. */
+    if (*tb_exit == LATX_HOT_COUNTER_EXIT) {
+        *last_tb = NULL;
+        return;
+    }
+#endif
     if (*tb_exit != TB_EXIT_REQUESTED) {
         *last_tb = tb;
         return;
@@ -2449,6 +2495,15 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 #endif
 
         while (!cpu_handle_interrupt(cpu, &last_tb)) {
+#ifdef CONFIG_SOFTMMU
+            if (unlikely(latxs_tier_pending())) {
+                /* Admission releases RCU and may invalidate/flush code.
+                 * No raw TB or call-entry pointer is reused afterwards. */
+                last_tb = NULL;
+                latxs_tier_run_pending(cpu);
+            }
+#endif
+
             TranslationBlock *tb;
             vaddr pc;
             uint64_t cs_base;
@@ -2544,18 +2599,37 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 #endif
                 mmap_lock();
 #ifdef CONFIG_LATX_TU
-                int do_tu = 0;
-                if (jit_tu_enabled() && (flags & HF_CPL_MASK) &&
-                    !(flags & HF_FORCE_TB_MODE)) {
-                    do_tu = 1;
+                bool allow_tu = jit_tu_enabled() && (flags & HF_CPL_MASK) &&
+                    !(flags & HF_FORCE_TB_MODE) && !cpu_is_inhibit_irq(cpu);
 #ifdef CONFIG_SOFTMMU
-                    if (tlb_rw_check(cpu->env_ptr, 1, pc + cs_base)) do_tu = 0;
-#endif
-                    if (cpu_is_inhibit_irq(cpu)) do_tu = 0;
+                if (allow_tu && tlb_rw_check(env, MMU_DATA_STORE, pc + cs_base)) {
+                    allow_tu = false;
                 }
+                if (allow_tu && option_tiered) {
+                    LatxsHotRecipe recipe;
 
-                tb = do_tu ? tu_gen_code(cpu, pc, cs_base, flags, cflags) :
-                             tb_gen_code(cpu, pc, cs_base, flags, cflags);
+                    if (latxs_tier_take(cpu, pc, cs_base, flags, cflags,
+                                        &recipe)) {
+                        tb = tu_gen_code_hot(cpu, pc, cs_base, flags, cflags,
+                                             &recipe);
+
+                    }
+                }
+#endif
+                if (!tb) {
+#ifdef CONFIG_SOFTMMU
+                    if (allow_tu && option_tiered &&
+                        latxs_hot_static_tu(cpu, flags, cflags)) {
+                        tb = tu_gen_code_static_tier(cpu, pc, cs_base, flags,
+                                                     cflags);
+                    } else
+#endif
+                    if (allow_tu && !option_tiered) {
+                        tb = tu_gen_code(cpu, pc, cs_base, flags, cflags);
+                    } else {
+                        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+                    }
+                }
 #else
                 tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
 #endif
