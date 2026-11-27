@@ -2061,6 +2061,28 @@ static void external_tu_count(uint64_t *counter)
     la_out3(LISA_AMADD_D, &la_zero, &la_a0, &la_a1);
 }
 
+/* An external stub is private until its source link is published. Its target
+ * never changes; unlink retires the whole stub until the code cache resets. */
+static bool external_tu_direct_jump(uint32_t *slot, uintptr_t target)
+{
+    int64_t bytes = (int64_t)(target - (uintptr_t)slot);
+    int64_t words = bytes >> 2;
+
+    if (bytes & 3) return false;
+    if (words == sextract64(words, 0, 26)) {
+        slot[0] = 0x50000000 | ((words >> 16) & 0x3ff) |
+                  (((uint64_t)words << 10) & 0x3fffc00);
+        slot[1] = 0x03400000; /* NOP */
+        return true;
+    }
+    int64_t upper = (words + (1 << 15)) >> 16;
+    if (words != sextract64(words, 0, 36) ||
+        upper != sextract64(upper, 0, 20)) return false;
+    slot[0] = 0x1e000004 | ((upper & 0xfffff) << 5); /* PCADDU18I a0 */
+    slot[1] = 0x4c000080 | ((words & 0xffff) << 10); /* JIRL zero,a0 */
+    return true;
+}
+
 void *latxs_external_tu_stub(TranslationBlock *tb, int n, void *target)
 {
     TRANSLATION_DATA *saved = lsenv->tr_data;
@@ -2069,6 +2091,9 @@ void *latxs_external_tu_stub(TranslationBlock *tb, int n, void *target)
     pthread_mutex_lock(&external_tu_lock);
     ExternalTUStub *stub = external_tu_alloc_locked(mtcc, tb->tc.ptr);
     pthread_mutex_unlock(&external_tu_lock);
+    /* A relative jump preserves the shared DMW code alias. Other execution
+     * modes retain the existing absolute sequence. */
+    bool direct = option_tiered && hamt_enabled() && hamt_mode_dmw();
     IR2_OPND done, tbptr;
     uint64_t check;
     int nr;
@@ -2124,21 +2149,28 @@ void *latxs_external_tu_stub(TranslationBlock *tb, int n, void *target)
     if (stub->trace) {
         external_tu_count(&stub->successes);
     }
-    la_imm(&la_a0, (uintptr_t)&stub->target);
-    if (hamt_enabled()) {
-        latxs_tr_dmw_in_fix_mem(&la_a0);
+    if (direct) {
+        /* Resolve this private two-word tail after IR2 assembly. */
+        la_out2i(LISA_ANDI, &la_zero, &la_zero, 0);
+        la_out2i(LISA_ANDI, &la_zero, &la_zero, 0);
+    } else {
+        la_imm(&la_a0, (uintptr_t)&stub->target);
+        if (hamt_enabled()) {
+            latxs_tr_dmw_in_fix_mem(&la_a0);
+        }
+        la_out2i(LISA_LD_D, &la_a0, &la_a0, 0);
+        if (hamt_enabled()) {
+            latxs_tr_dmw_in_fix_mem(&la_a0);
+        }
+        la_out2i(LISA_JIRL, &la_zero, &la_a0, 0);
     }
-    la_out2i(LISA_LD_D, &la_a0, &la_a0, 0);
-    if (hamt_enabled()) {
-        latxs_tr_dmw_in_fix_mem(&la_a0);
-    }
-    la_out2i(LISA_JIRL, &la_zero, &la_a0, 0);
     lsassert(scratch.ir2_asm_nr <= ARRAY_SIZE(stub->code));
     nr = latxs_tr_ir2_assemble(stub->code);
     latxs_tr_fini();
     mm_free(scratch.ir2_array);
     lsenv->tr_data = saved;
-    if (nr < 0) {
+    if (nr < 0 || (direct && (nr < 2 ||
+        !external_tu_direct_jump(stub->code + nr - 2, (uintptr_t)target)))) {
         return NULL;
     }
     flush_idcache_range((uintptr_t)stub->code, (uintptr_t)stub->code, nr * 4);

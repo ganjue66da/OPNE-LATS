@@ -1396,7 +1396,8 @@ static void latxs_tb_set_jmp_target(TranslationBlock *tb,
             !(tb->bool_flags & IS_AOT_TB) &&
             tucp_fast_direct_check() && !tb_is_tu(tb) &&
             (tb->flags & HF_CPL_MASK) == HF_CPL_MASK &&
-            tb_is_tu(next_tb) && TB_TU_PAGES(next_tb)) {
+            tb_is_tu(next_tb) && TB_TU_PAGES(next_tb) &&
+            !latxs_tucp_link_can_bypass_check(tb, next_tb)) {
             void *entry = latxs_external_tu_stub(tb, n, (void *)target_ptr);
             if (entry) {
                 __latxs_tb_set_jmp_target(tb, n, entry, false);
