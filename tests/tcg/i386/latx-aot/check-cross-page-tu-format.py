@@ -30,6 +30,8 @@ AOT_BLOCK_SIZE = 176
 AOT_TU_TIER_HOT = 1
 AOT_TU_TIER_COLD = 2
 AOT_TU_TIER_MASK = 3
+ENTRY_INDEX_FOOTER = struct.Struct("<8sIIQ")
+ENTRY_INDEX_MAGIC = b"AOTEIDX1"
 MASK64 = (1 << 64) - 1
 XXH_PRIME64_1 = 0x9E3779B185EBCA87
 XXH_PRIME64_2 = 0xC2B2AE3D27D4EB4F
@@ -74,8 +76,26 @@ def page_fingerprint(guest_code: bytes | bytearray | memoryview) -> int:
     return (result ^ (result >> 32)) & MASK64
 
 
+def entry_fingerprint(data: bytes | bytearray, page: int, offset: int) -> int:
+    length = min(16, 4096 - offset)
+    start = page + 16 + offset
+    lo, hi = struct.unpack("<QQ", data[start:start + length].ljust(16, b"\0"))
+    seeds = (1 + XXH_PRIME64_1 + XXH_PRIME64_2,
+             1 + XXH_PRIME64_2, 1, 1 - XXH_PRIME64_1)
+    values = [xxh64_round(seed, word) for seed, word in
+              zip(seeds, (lo, hi, offset, length))]
+    result = sum(rol64(value, rotation) for value, rotation in
+                 zip(values, (1, 7, 12, 18))) & MASK64
+    for value in values:
+        result = xxh64_merge(result, value)
+    result = ((result ^ (result >> 33)) * XXH_PRIME64_2) & MASK64
+    result = ((result ^ (result >> 29)) * XXH_PRIME64_3) & MASK64
+    return (result ^ (result >> 32)) & MASK64
+
+
 def parse_cache_bytes(
-    data: bytes | bytearray,
+    data: bytes | bytearray, *, require_entry_index: bool = False,
+    visit_tu=None,
 ) -> tuple[int, int, int, int, int]:
     if len(data) < AOT_TAIL_SIZE:
         raise ValueError("truncated AOT tail")
@@ -88,6 +108,8 @@ def parse_cache_bytes(
     cross_page_payloads: dict[int, tuple[tuple[int, int], ...]] = {}
     payload_count = 0
     references: list[tuple[int, int, int]] = []
+    indexed_members: list[tuple[int, int, int, int]] = []
+    reference_pages: dict[tuple[int, int], int] = {}
 
     while offset + 16 <= len(data):
         magic, _page_hash, page_records, page_size = struct.unpack_from(
@@ -120,6 +142,7 @@ def parse_cache_bytes(
                     ])
                 references.append((tu_id, anchor_delta,
                                    container_fingerprint))
+                reference_pages[(tu_id, anchor_delta)] = offset
                 record += TU_REF.size
                 continue
 
@@ -183,6 +206,8 @@ def parse_cache_bytes(
                               (first_pc & ~0xFFF)) & ((1 << 64) - 1)
                 if page_delta & (1 << 63):
                     page_delta -= 1 << 64
+                indexed_members.append((tu_id, -page_delta, offset,
+                                        block_pc & 0xFFF))
                 if page_delta not in dependency_deltas:
                     raise ValueError(
                         f"TU block dependency missing at {record:#x}"
@@ -198,6 +223,8 @@ def parse_cache_bytes(
                     f"TU payload size mismatch at {record:#x}: "
                     f"expected {expected_size}, got {tu_size}"
                 )
+            if visit_tu:
+                visit_tu(record, blocks, tu_tbs, tuple(dependencies))
             if tu_pages > 1:
                 if tu_id in cross_page_payloads:
                     raise ValueError(
@@ -239,6 +266,26 @@ def parse_cache_bytes(
             f"dangling TU references: {sorted(references_by_tu)}"
         )
 
+    info_start = len(data) - AOT_TAIL_SIZE - 8 - page_count * 16
+    footer_start = info_start - ENTRY_INDEX_FOOTER.size
+    if (footer_start >= offset and
+            data[footer_start:footer_start + 8] == ENTRY_INDEX_MAGIC):
+        _magic, version, count, checksum = ENTRY_INDEX_FOOTER.unpack_from(
+            data, footer_start)
+        if version != 1 or offset + count * 8 != footer_start:
+            raise ValueError("invalid AOT entry index layout")
+        stored = list(struct.unpack_from(f"<{count}Q", data, offset))
+        expected = sorted({entry_fingerprint(
+            data, reference_pages[tu_id, delta] if delta else owner_page, pc)
+            for tu_id, delta, owner_page, pc in indexed_members})
+        actual_checksum = 14695981039346656037
+        for key in stored:
+            actual_checksum = ((actual_checksum ^ key) * 1099511628211) & MASK64
+        if stored != expected or actual_checksum != checksum:
+            raise ValueError("AOT entry index does not cover the saved members")
+    elif require_entry_index:
+        raise ValueError("missing AOT entry index")
+
     return (page_count, payload_count, tb_count, cross_page_count,
             max_tu_pages)
 
@@ -251,9 +298,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("cache", type=Path)
     parser.add_argument("--require-cross-page", action="store_true")
+    parser.add_argument("--require-entry-index", action="store_true")
     args = parser.parse_args()
 
-    pages, tus, tbs, cross_page, max_tu_pages = parse_cache(args.cache)
+    pages, tus, tbs, cross_page, max_tu_pages = parse_cache_bytes(
+        args.cache.read_bytes(), require_entry_index=args.require_entry_index)
     if args.require_cross_page and not cross_page:
         raise SystemExit("FAIL: cache contains no cross-page TU")
     print(

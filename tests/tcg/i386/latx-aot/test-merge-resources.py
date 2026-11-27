@@ -13,9 +13,10 @@ import tempfile
 
 root = Path(__file__).resolve().parents[4]
 source = (root / 'target/i386/latx/sbt/merge.c').read_text()
+format_source = (root / 'target/i386/latx/sbt/sys-aot-format.c').read_text()
 
 
-def function(name):
+def function(name, source=source):
     start = source.index(name + '(')
     start = source.rfind('\n', 0, start) + 1
     end = source.index('{', start) + 1
@@ -102,9 +103,11 @@ static int file_lock(const char *name, int *fd, int type, bool block)
 }
 static void aot_merge_close_fd(int *fd) { (void)fd; }
 static void aot_merge_unlock_fd(int *fd) { (void)fd; }
-static void *load_file_to_mem(char *name, uint64_t *size, uint32_t mode)
+static void *load_file_to_mem(const char *name, uint64_t *size, uint32_t mode,
+                              bool remove_invalid)
 {
     (void)mode;
+    assert(remove_invalid);
     int slot = load_calls++;
     if (slot == fail_input) { return NULL; }
     int fd = open(name, O_RDONLY);
@@ -214,6 +217,8 @@ int main(void)
 
 
 def run(extra_helpers='', test_main=main):
+    extra_helpers = (function('bool aot_page_data_size', format_source) +
+                     '\n' + extra_helpers)
     if 'static bool aot_merge_write(' in source:
         extra_helpers = function('static bool aot_merge_write') + extra_helpers
     bodies = '\n'.join(function(name) for name in (

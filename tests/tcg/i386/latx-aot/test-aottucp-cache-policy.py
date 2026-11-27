@@ -78,6 +78,7 @@ typedef struct aot_tail {
 static aot_tail saved;
 static FILE *out_tb_file;
 static aot_tail *read_disk_tail(int fd);
+static bool aot_save_entry_index(int pages) { (void)pages; return true; }
 #define LATX_JMP_CACHE_HASH_PAGE 0
 #define LATX_JMP_CACHE_HASH_FULL 1
 #define LATX_JMP_CACHE_HASH_LINE 2

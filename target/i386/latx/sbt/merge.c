@@ -629,7 +629,7 @@ static int aot_merge_file(const char *file_name, uint32_t aot_mode)
         goto exit;
     }
 
-    ctx.out_file = fopen(merged_file_name, "wb");
+    ctx.out_file = fopen(merged_file_name, "wb+");
     if (!ctx.out_file) {
         fprintf(stderr, "[AOT] open merge output failed: %s\n", merged_file_name);
         goto exit;
@@ -659,12 +659,17 @@ static int aot_merge_file(const char *file_name, uint32_t aot_mode)
         (sizeof(page_info_array_t) + tail1->page_num * sizeof(page_info_t)));
     uint32_t h;
     uintptr_t file_end;
+    uint64_t page_data_size;
     uint32_t magic, curr_page_sum_size;
     void *guest_code;
     uintptr_t page1, page2;
 
     page1 = file1_ptr;
-    file_end = (uintptr_t)info_array1;
+    if (!aot_page_data_size((const uint8_t *)file1_ptr, info_array1,
+                            &page_data_size)) {
+        goto exit;
+    }
+    file_end = file1_ptr + page_data_size;
     int max_file_size = 4096;
 
     while (page1 < file_end) {
@@ -723,7 +728,11 @@ static int aot_merge_file(const char *file_name, uint32_t aot_mode)
     }
 
     page2 = file2_ptr;
-    file_end = (uintptr_t)info_array2;
+    if (!aot_page_data_size((const uint8_t *)file2_ptr, info_array2,
+                            &page_data_size)) {
+        goto exit;
+    }
+    file_end = file2_ptr + page_data_size;
 
     while(page2 < file_end) {
         page_head *ph = (page_head *)page2;

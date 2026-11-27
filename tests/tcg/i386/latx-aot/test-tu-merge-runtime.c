@@ -360,6 +360,66 @@ static void write_cache(const char *name, const void *data, uint64_t size)
     g_free(path);
 }
 
+static AOTEntryIndex read_entry_index(const uint8_t *data, uint64_t size)
+{
+    const aot_tail *tail = (const void *)(data + size - sizeof(*tail));
+    size_t page_info_size;
+
+    assert(aot_page_info_size(tail->page_num, &page_info_size));
+    return aot_read_entry_index(data, (const void *)((const uint8_t *)tail -
+                                                     page_info_size));
+}
+
+static void check_persisted_entry_index(void)
+{
+    uint64_t as, bs, size, repeated_size;
+    int32_t jump = 0;
+    int32_t first_jump = TARGET_PAGE_SIZE + TARGET_PAGE_SIZE - 7 - 10;
+    uint8_t *last_entry = guest_pages[1] + TARGET_PAGE_SIZE - 7;
+
+    /* Two instructions ending at the page boundary, in the non-anchor page. */
+    entry_offsets[1] = TARGET_PAGE_SIZE - 7;
+    last_entry[0] = 0xb0; /* MOV AL, 0xad */
+    last_entry[1] = 0xad;
+    last_entry[2] = 0xe9; /* JMP to the start of the next page */
+    memcpy(last_entry + 3, &jump, sizeof(jump));
+    memcpy(guest_pages[0] + 6, &first_jump, sizeof(first_jump));
+
+    option_aot_hot = 0;
+    g_autofree void *a = make_input(0, 3, 0, &as);
+    g_autofree void *b = make_input(2, 3, 0x100000, &bs);
+    assert(!read_entry_index(a, as).count);
+    assert(!read_entry_index(b, bs).count);
+    option_aot_hot = 1;
+    g_autofree void *merged = merge_inputs(b, bs, a, as, &size, 5, 1);
+    AOTEntryIndex index = read_entry_index(merged, size);
+
+    /* The lock-free filter and the disk writer must hash the same bytes,
+     * including unaligned entries and every clipped end-of-page prefix. */
+    for (unsigned offset = 0; offset < TARGET_PAGE_SIZE; offset++) {
+        assert(aot_entry_fingerprint_live(guest_pages[0], offset) ==
+               aot_entry_fingerprint(guest_pages[0], offset));
+    }
+    assert(index.count == 5);
+    for (unsigned i = 0; i < 5; i++) {
+        assert(aot_entry_index_contains(&index,
+            aot_entry_fingerprint(guest_pages[i], entry_offsets[i])));
+    }
+    assert(!aot_entry_index_contains(&index,
+                                    aot_entry_fingerprint(guest_pages[0], 1)));
+    g_autofree void *repeated = merge_inputs(b, bs, merged, size,
+                                            &repeated_size, 5, 1);
+    assert(repeated_size == size && !memcmp(repeated, merged, size));
+    write_cache("hot-index-sample", merged, size);
+
+    /* A damaged optional index must not make valid code records unusable. */
+    ((uint8_t *)index.keys)[0] ^= 1;
+    assert(validate_aot_layout(merged, size));
+    assert(!read_entry_index(merged, size).count);
+    fprintf(stderr, "PASS: persisted cross-page entry index, clipped prefix, "
+                    "legacy input, idempotent merge and checksum fallback\n");
+}
+
 static void check_cache(const char *name, const void *data, uint64_t size)
 {
     char *path = g_strdup_printf("%s%s", aot_file_path, name);
@@ -936,6 +996,11 @@ static void run_test(CPUState *cpu, run_on_cpu_data unused)
         memcpy(p + 1, &imm, sizeof(imm));
         p[5] = 0xe9; /* jmp next page */
         memcpy(p + 6, &rel, sizeof(rel));
+    }
+    if (g_getenv("AOT_TEST_ENTRY_INDEX")) {
+        check_persisted_entry_index();
+        fflush(NULL);
+        _exit(0);
     }
     if (g_getenv("AOT_TEST_SCHEDULER")) {
         start_scheduler(cpu);

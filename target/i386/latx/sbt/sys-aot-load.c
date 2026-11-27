@@ -891,6 +891,9 @@ typedef struct AotPerfCounters {
     uint64_t page_compare_match_count;
     uint64_t page_compare_reject_count;
     uint64_t runtime_lookup_ns;
+    uint64_t entry_index_checks;
+    uint64_t entry_index_negatives;
+    uint64_t entry_index_shadow_misses;
     uint64_t register_activate_page_count;
     uint64_t register_activate_tb_count;
     uint64_t register_activate_ns;
@@ -1342,6 +1345,12 @@ void aot_perf_emit_summary(void)
             (unsigned long long)aot_perf_read_u64(&aot_perf_counters.page_compare_match_count),
             (unsigned long long)aot_perf_read_u64(&aot_perf_counters.page_compare_reject_count),
             aot_perf_seconds(lookup_ns));
+    aot_perf_emit_event_begin("entry_index_summary");
+    fprintf(stderr, ",\"checks\":%" PRIu64 ",\"negatives\":%" PRIu64
+            ",\"shadow_misses\":%" PRIu64 "}\n",
+            aot_perf_read_u64(&aot_perf_counters.entry_index_checks),
+            aot_perf_read_u64(&aot_perf_counters.entry_index_negatives),
+            aot_perf_read_u64(&aot_perf_counters.entry_index_shadow_misses));
     aot_perf_emit_event_begin("register_activate_tb_summary");
     fprintf(stderr,
             ",\"register_activate_page_count\":%llu,"
@@ -1533,10 +1542,31 @@ AOTPublishedFile *load_aot_file(const char *file_name, uint32_t aot_mode)
     }
     published->tb_ptr = mem_ptr;
     published->size = size;
-    published->has_native_core = has_native_core;
     published->hash_table = index.hash_table;
     published->hash_size = index.hash_size;
     published->generation = aot_alloc_file_generation();
+    published->has_native_core = has_native_core;
+    const char *entry_mode = getenv("LATS_AOT_ENTRY_INDEX");
+    const char *direct = getenv("LATS_AOT_DIRECT_ENTRY");
+    if (!entry_mode && direct && !strcmp(direct, "1") &&
+            aot_mode == AOT_USER && aot_hot_tu_lookup_enabled() &&
+            (index.tail->flags & (UINT64_C(1) << AOT_TU_FLAG_BIT))) {
+        int64_t start = g_get_monotonic_time();
+        if (aot_build_tu_direct_index(&published->direct_index, mem_ptr,
+                                      index.info_array)) {
+            unsigned bits = 64 - published->direct_index.shift;
+            fprintf(stderr, "[LATS-AOT-DIRECT] entries=%u build_us=%" PRId64
+                    " buckets=%u\n", published->direct_index.bucket[1U << bits],
+                    g_get_monotonic_time() - start, 1U << bits);
+        }
+    }
+    if (!published->direct_index.entries && aot_mode == AOT_USER &&
+            (!entry_mode || strcmp(entry_mode, "off"))) {
+        published->entry_index = aot_read_entry_index(mem_ptr,
+                                                       index.info_array);
+        published->entry_index.shadow = entry_mode &&
+                                        !strcmp(entry_mode, "shadow");
+    }
     index.hash_table = NULL;
 
     aot_verbose_log("[AOT][Load] Opened: %s, pages=%u, hash_size=%u\n",
@@ -1773,10 +1803,32 @@ static tb_page_addr_t aot_probe_code_page(CPUArchState *env, vaddr pc,
     return pp;
 }
 
-static uint64_t aot_find_tu_page_record(CPUState *cpu, vaddr page_pc,
-        ADDR *page_hva, tb_page_addr_t *page_phys)
+static bool aot_check_entry_index(const AOTEntryIndex *index, uint64_t fingerprint)
 {
-    CPUArchState *env = cpu->env_ptr;
+    bool present = aot_entry_index_contains(index, fingerprint);
+
+    if (aot_perf_enabled()) {
+        qatomic_inc(&aot_perf_counters.entry_index_checks);
+        if (!present) {
+            qatomic_inc(&aot_perf_counters.entry_index_negatives);
+        }
+    }
+    return present;
+}
+#endif
+
+static uint64_t aot_find_tu_page_record(CPUState *cpu, vaddr pc,
+        ADDR *page_hva, const AOTEntryIndex *entry_index, bool *entry_negative)
+{
+#ifndef CONFIG_SOFTMMU
+    return 0;
+#else
+    CPUX86State *env = cpu->env_ptr;
+    vaddr page_pc = pc & TARGET_PAGE_MASK;
+    unsigned offset = pc & ~TARGET_PAGE_MASK;
+    bool indexed = entry_index && entry_index->count;
+    bool prefilter = indexed && !entry_index->shadow &&
+                     option_tiered && option_aot_hot;
 
     for (int retry = 0; retry < 8; retry++) {
         void *host_page = NULL;
@@ -1785,6 +1837,10 @@ static uint64_t aot_find_tu_page_record(CPUState *cpu, vaddr page_pc,
 
         if (phys == (tb_page_addr_t)-1 ||
                 !aot_host_pc_in_main_ram(host_page)) {
+            return 0;
+        }
+        if (prefilter && !aot_check_entry_index(entry_index,
+                aot_entry_fingerprint_live(host_page, offset))) {
             return 0;
         }
         phys &= TARGET_PAGE_MASK;
@@ -1809,14 +1865,21 @@ static uint64_t aot_find_tu_page_record(CPUState *cpu, vaddr page_pc,
         tlb_protect_code(phys);
 #endif
 #endif
+        if (indexed && !prefilter) {
+            bool present = aot_check_entry_index(entry_index,
+                    aot_entry_fingerprint(locked_host_page, offset));
+
+            *entry_negative = !present;
+            if (!present && !entry_index->shadow) {
+                tb_unlock_page0(phys);
+                return 0;
+            }
+        }
         uint64_t file_addr = find_aot_tu_page((ADDR)locked_host_page,
                 phys >> TARGET_PAGE_BITS);
         tb_unlock_page0(phys);
         if (page_hva) {
             *page_hva = (ADDR)locked_host_page;
-        }
-        if (page_phys) {
-            *page_phys = phys;
         }
         return file_addr;
     }
@@ -2900,9 +2963,15 @@ static bool aot_tu_dependency_matches(const void *host_page,
     return false;
 }
 
+typedef struct AOTTUFilePages {
+    const page_head *anchor;
+    const page_head *member;
+    int64_t member_delta;
+} AOTTUFilePages;
+
 static bool aot_lock_tu_dependencies(CPUState *cpu, vaddr anchor_page,
-        aot_tu_head *tu_head, const tb_page_addr_t *extra_pages,
-        unsigned extra_count)
+        aot_tu_head *tu_head, const AOTTUFilePages *file_pages,
+        const tb_page_addr_t *extra_pages, unsigned extra_count)
 {
     AOTTUPageDependency deps[AOT_TU_MAX_PAGES];
     tb_page_addr_t *phys_pages;
@@ -2991,8 +3060,14 @@ static bool aot_lock_tu_dependencies(CPUState *cpu, vaddr anchor_page,
                 stable = false;
                 break;
             }
-            if (!aot_tu_dependency_matches(host_page, tu_head,
-                                            deps[i].pc_delta)) {
+            /* The entry search already located these file records. Only
+             * guest mappings and bytes need revalidation under the locks. */
+            int64_t delta = deps[i].pc_delta;
+            const page_head *saved = !delta ? file_pages->anchor :
+                delta == file_pages->member_delta ? file_pages->member : NULL;
+
+            if (saved ? memcmp(host_page, saved + 1, TARGET_PAGE_SIZE) != 0 :
+                        !aot_tu_dependency_matches(host_page, tu_head, delta)) {
                 /*
                  * Stable mapping but wrong content: this candidate cannot
                  * be used. Do not repeat identical checks eight times.
@@ -4192,17 +4267,28 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
     return ret;
 }
 
-static bool aot_tu_matches(const aot_tu_head *tu_head,
-        vaddr anchor_page, vaddr pc, uint64_t cs_base,
+static bool aot_tu_member_matches(const aot_tu_head *tu_head,
+        const aot_block *block, vaddr anchor_page, vaddr pc, uint64_t cs_base,
         uint32_t flags, int cflags)
 {
-    aot_block *blocks = aot_tu_blocks((aot_tu_head *)tu_head);
+    return aot_tu_rebase_pc(tu_head, anchor_page, block->pc) == pc &&
+           block->cs_base == cs_base && block->flags == flags &&
+           block->cflags == cflags;
+}
 
+static bool aot_tu_matches(const aot_tu_head *tu_head,
+        vaddr anchor_page, vaddr pc, uint64_t cs_base,
+        uint32_t flags, int cflags, const aot_block *member)
+{
+    const aot_block *blocks = aot_tu_blocks((aot_tu_head *)tu_head);
+
+    if (member) {
+        return aot_tu_member_matches(tu_head, member, anchor_page, pc, cs_base,
+                                     flags, cflags);
+    }
     for (uint32_t i = 0; i < tu_head->tb_count; i++) {
-        if (aot_tu_rebase_pc(tu_head, anchor_page, blocks[i].pc) == pc &&
-                blocks[i].cs_base == cs_base &&
-                blocks[i].flags == flags &&
-                blocks[i].cflags == cflags) {
+        if (aot_tu_member_matches(tu_head, &blocks[i], anchor_page, pc, cs_base,
+                                  flags, cflags)) {
             return true;
         }
     }
@@ -4223,14 +4309,15 @@ static bool aot_tu_has_page(const aot_tu_head *tu_head, int64_t pc_delta)
 
 static TranslationBlock *aot_try_load_tu(CPUState *cpu, vaddr pc,
         uint64_t cs_base, uint32_t flags, int cflags, vaddr hva,
-        uint64_t file_disp, vaddr anchor_page, ENV *lsenv,
-        uint32_t *candidate_tb_count, uint32_t *loaded_tb_count)
+        uint64_t file_disp, vaddr anchor_page, const AOTTUFilePages *file_pages,
+        ENV *lsenv, uint32_t *candidate_tb_count, uint32_t *loaded_tb_count,
+         const aot_block *member)
 {
     aot_tu_head *tu_head = (aot_tu_head *)file_disp;
 
     if ((tu_head->page_count > 1 && !aot_cross_page_tu_enabled()) ||
             !aot_tu_matches(tu_head, anchor_page, pc, cs_base, flags,
-                            cflags)) {
+                            cflags, member)) {
         return NULL;
     }
     if (aot_tu_still_blocked(cpu, tu_head, anchor_page, cs_base)) {
@@ -4240,7 +4327,8 @@ static TranslationBlock *aot_try_load_tu(CPUState *cpu, vaddr pc,
     AOTTUStaticSummary summary = aot_tu_static_summary(tu_head, anchor_page);
     bool native_core = summary.native_core_count != 0;
     if (!native_core) {
-        if (!aot_lock_tu_dependencies(cpu, anchor_page, tu_head, NULL, 0)) {
+        if (!aot_lock_tu_dependencies(cpu, anchor_page, tu_head, file_pages,
+                                      NULL, 0)) {
             return NULL;
         }
         TranslationBlock *tb = load_tu(cpu, pc, cs_base, flags, cflags, hva,
@@ -4258,7 +4346,7 @@ static TranslationBlock *aot_try_load_tu(CPUState *cpu, vaddr pc,
      * Drop all locks, sort the union and revalidate mappings/bytes each time;
      * never acquire a lower page while holding a higher one. */
     for (unsigned retry = 0; retry < 8; retry++) {
-        if (!aot_lock_tu_dependencies(cpu, anchor_page, tu_head,
+        if (!aot_lock_tu_dependencies(cpu, anchor_page, tu_head, file_pages,
                 (const tb_page_addr_t *)extra->data, extra->len)) {
             break;
         }
@@ -4286,19 +4374,24 @@ static TranslationBlock *aot_try_load_tu(CPUState *cpu, vaddr pc,
 
 static TranslationBlock *aot_load_tu_ref(CPUState *cpu, vaddr pc,
         uint64_t cs_base, uint32_t flags, int cflags,
-        const aot_tu_ref *ref, vaddr container_page, ENV *lsenv,
-        uint32_t *candidate_tb_count, uint32_t *loaded_tb_count)
+        const aot_tu_ref *ref, vaddr container_page, const page_head *container,
+        ENV *lsenv, uint32_t *candidate_tb_count, uint32_t *loaded_tb_count)
 {
     vaddr anchor_page = container_page + ref->anchor_delta;
     ADDR anchor_hva = 0;
     uint64_t anchor_file = aot_find_tu_page_record(cpu, anchor_page,
-            &anchor_hva, NULL);
+            &anchor_hva, NULL, NULL);
 
     if (!anchor_file) {
         return NULL;
     }
 
-    page_head *anchor_head = (page_head *)anchor_file;
+    const page_head *anchor_head = (const page_head *)anchor_file;
+    AOTTUFilePages file_pages = {
+        .anchor = anchor_head,
+        .member = container,
+        .member_delta = -ref->anchor_delta,
+    };
     uint64_t record = anchor_file + sizeof(*anchor_head) + TARGET_PAGE_SIZE;
     for (uint32_t i = 0; i < anchor_head->tb_count; i++) {
         uint32_t magic = *(uint32_t *)record;
@@ -4308,8 +4401,9 @@ static TranslationBlock *aot_load_tu_ref(CPUState *cpu, vaddr pc,
             if (tu_head->tu_id == ref->tu_id &&
                     aot_tu_has_page(tu_head, -ref->anchor_delta)) {
                 TranslationBlock *tb = aot_try_load_tu(cpu, pc, cs_base,
-                        flags, cflags, anchor_hva, record, anchor_page, lsenv,
-                        candidate_tb_count, loaded_tb_count);
+                        flags, cflags, anchor_hva, record, anchor_page,
+                        &file_pages, lsenv, candidate_tb_count, loaded_tb_count,
+                        NULL);
                 if (tb) {
                     return tb;
                 }
@@ -4324,7 +4418,7 @@ static TranslationBlock *aot_load_tu_ref(CPUState *cpu, vaddr pc,
     return NULL;
 }
 
-TranslationBlock *load_page_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
+static TranslationBlock *load_page_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
         uint32_t flags, int cflags, vaddr hva, uint64_t file_disp, ENV *lsenv)
 {
 #if DEBUG_AOT
@@ -4333,7 +4427,8 @@ TranslationBlock *load_page_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
     bool perf_enabled = aot_perf_enabled();
     uint64_t perf_begin = perf_enabled ? aot_perf_now_ns() : 0;
     TranslationBlock *ret_tb = NULL;
-    page_head *ph = (page_head *)file_disp;
+    const page_head *ph = (const page_head *)file_disp;
+    const AOTTUFilePages file_pages = { .anchor = ph };
     TranslationBlock *curr_tb;
     uint32_t record_count = 0;
     uint32_t candidate_tb_count = 0;
@@ -4352,15 +4447,15 @@ TranslationBlock *load_page_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
             aot_tu_head *tu_head = (aot_tu_head *)file_disp;
 
             curr_tb = aot_try_load_tu(cpu, pc, cs_base, flags, cflags,
-                    hva, file_disp, container_page, lsenv,
-                    &candidate_tb_count, &loaded_tb_count);
+                    hva, file_disp, container_page, &file_pages, lsenv,
+                    &candidate_tb_count, &loaded_tb_count, NULL);
             file_disp += tu_head->tu_sum_size;
         } else if (magic == AOT_TU_REF_MAGIC) {
             aot_tu_ref *ref = (aot_tu_ref *)file_disp;
 
             if (aot_cross_page_tu_enabled()) {
                 curr_tb = aot_load_tu_ref(cpu, pc, cs_base, flags, cflags,
-                        ref, container_page, lsenv, &candidate_tb_count,
+                        ref, container_page, ph, lsenv, &candidate_tb_count,
                         &loaded_tb_count);
             }
             file_disp += sizeof(*ref);
@@ -4393,21 +4488,108 @@ TranslationBlock *load_page_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
     return ret_tb;
 }
 
-TranslationBlock *load_aot_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
-        uint32_t flags, int cflags, ENV *lsenv)
+#ifdef CONFIG_SOFTMMU
+/* A single entry lookup yields the canonical payload and the saved source
+ * page, including when the entry is on a non-anchor page. The normal loader
+ * still has to lock and compare every dependency and validate relocations. */
+static TranslationBlock *aot_load_tu_direct(CPUState *cpu, vaddr pc,
+        uint64_t cs_base, uint32_t flags, int cflags, ENV *lsenv,
+         const AOTTUDirectIndex *idx)
+{
+    CPUX86State *env = cpu->env_ptr;
+    vaddr container_page = pc & TARGET_PAGE_MASK;
+    void *host_page = NULL;
+    tb_page_addr_t pp = aot_probe_code_page(env, container_page, &host_page);
+
+    if (pp == (tb_page_addr_t)-1 || !aot_host_pc_in_main_ram(host_page)) {
+        return NULL;
+    }
+    uint64_t key = aot_tu_entry_key(get_page_hash(host_page),
+                                  pc & ~TARGET_PAGE_MASK, cs_base, flags,
+                                  cflags);
+    uint32_t bucket = key >> idx->shift;
+    bool perf_enabled = aot_perf_enabled();
+    uint64_t perf_begin = perf_enabled ? aot_perf_now_ns() : 0;
+    uint32_t candidates = 0, loaded = 0;
+    TranslationBlock *tb = NULL;
+
+    if (perf_enabled) {
+        qatomic_inc(&aot_perf_counters.entry_index_checks);
+    }
+    uint32_t i = idx->bucket[bucket], end = idx->bucket[bucket + 1];
+    while (i < end && idx->entries[i].key < key) {
+        i++;
+    }
+    if (i == end || idx->entries[i].key != key) {
+        if (perf_enabled) {
+            qatomic_inc(&aot_perf_counters.entry_index_negatives);
+        }
+        return NULL;
+    }
+    for (; i < end && idx->entries[i].key == key; i++) {
+        const AOTTUEntry *entry = &idx->entries[i];
+        const uint8_t *file = in_tb_ptr;
+        const page_head *anchor = (const void *)(file +
+            idx->pages->pages[entry->anchor].file_offset);
+        const page_head *source = (const void *)(file +
+            idx->pages->pages[entry->source].file_offset);
+        aot_tu_head *tu = (void *)((const uint8_t *)anchor + entry->record_offset);
+        const aot_block *ab = &aot_tu_blocks(tu)[entry->member];
+        int64_t delta = (ab->pc & TARGET_PAGE_MASK) -
+                        (tu->first_pc & TARGET_PAGE_MASK);
+        vaddr anchor_page = container_page - delta;
+        AOTTUFilePages pages = {
+            .anchor = anchor,
+            .member = source,
+            .member_delta = delta,
+        };
+
+        tb = aot_try_load_tu(cpu, pc, cs_base, flags, cflags, 0,
+                (uintptr_t)tu, anchor_page, &pages, lsenv, &candidates,
+                &loaded, ab);
+        if ((uintptr_t)tb == -1) {
+            tb = NULL;
+            break;
+        }
+        if (tb) {
+            break;
+        }
+    }
+    if (perf_enabled) {
+        aot_perf_record_register_activate_tb(AOT_USER, candidates, loaded,
+                aot_perf_now_ns() - perf_begin);
+    }
+    return tb;
+}
+#endif
+
+static TranslationBlock *load_aot_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
+        uint32_t flags, int cflags, ENV *lsenv,
+        const AOTPublishedFile *file)
 {
 #if DEBUG_AOT
     uint64_t begin = get_tsc();
 #endif
+#ifdef CONFIG_SOFTMMU
+    if (file->direct_index.entries) {
+        return aot_load_tu_direct(cpu, pc, cs_base, flags, cflags,
+                                  lsenv, &file->direct_index);
+    }
+#endif
+    const AOTEntryIndex *entry_index = &file->entry_index;
     ADDR hva = 0;
-    uint64_t file_addr = aot_find_tu_page_record(cpu,
-            pc & TARGET_PAGE_MASK, &hva, NULL);
+    bool index_negative = false;
+    uint64_t file_addr = aot_find_tu_page_record(cpu, pc, &hva, entry_index,
+                                                &index_negative);
 
     if (!file_addr) {
         return NULL;
     }
     TranslationBlock *tb = load_page_tu(cpu, pc, cs_base, flags, cflags,
                                         hva, file_addr, lsenv);
+    if (index_negative && (tb)) {
+        qatomic_inc(&aot_perf_counters.entry_index_shadow_misses);
+    }
 #if DEBUG_AOT
     load_aot_time += (get_tsc() - begin);
 #endif
@@ -4473,7 +4655,8 @@ static TranslationBlock *aot_load_dispatch_selected(
 {
 #ifdef CONFIG_LATX_TU
     if (selection->use_tu) {
-        return load_aot_tu(cpu, pc, cs_base, flags, cflags, lsenv);
+        return load_aot_tu(cpu, pc, cs_base, flags, cflags, lsenv,
+                           selection->file);
     }
 #else
     (void)selection;

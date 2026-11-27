@@ -22,6 +22,8 @@ static void aot_free_file_rcu(AOTPublishedFile *file)
 {
     munmap(file->tb_ptr, file->size);
     free(file->hash_table);
+    g_free(file->direct_index.entries);
+    g_free(file->direct_index.bucket);
     free(file);
 }
 

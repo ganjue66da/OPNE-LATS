@@ -33,8 +33,23 @@
 aot_tail *get_aot_tail(int fd);
 bool test_integrity(int fd, uint32_t aot_mode);
 bool validate_aot_layout(const void *mem_ptr, uint64_t file_size);
+/* Reports replacement-capable payloads only after successful validation. */
 bool validate_aot_layout_with_native_core(const void *mem_ptr,
         uint64_t file_size, bool *has_native_core);
+
+typedef struct AOTEntryIndex {
+    const uint8_t *keys;          /* borrowed from the published file */
+    uint32_t count;
+    bool shadow;
+} AOTEntryIndex;
+
+bool aot_page_data_size(const uint8_t *file, const page_info_array_t *pages,
+                        uint64_t *size);
+AOTEntryIndex aot_read_entry_index(const uint8_t *file,
+                                   const page_info_array_t *pages);
+uint64_t aot_entry_fingerprint(const uint8_t *page, unsigned offset);
+uint64_t aot_entry_fingerprint_live(const uint8_t *page, unsigned offset);
+bool aot_entry_index_contains(const AOTEntryIndex *index, uint64_t fingerprint);
 bool save_aot_tail(int page_num, int tb_num, uint32_t aot_mode);
 uint32_t get_page_hash(uint32_t *guest_code);
 uint64_t get_page_fingerprint(const void *guest_code);

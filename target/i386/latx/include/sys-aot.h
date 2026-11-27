@@ -153,10 +153,6 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
         uint64_t cs_base, uint32_t flags, int cflags,
         vaddr hva, uint64_t file_disp, vaddr container_page, ENV *lsenv,
         uint32_t *loaded_tb_count);
-TranslationBlock *load_page_tu(CPUState *cpu, vaddr pc, uint64_t cs_base, uint32_t flags,
-        int cflags, vaddr hva, uint64_t file_disp, ENV *lsenv);
-TranslationBlock *load_aot_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
-        uint32_t flags, int cflags, ENV *lsenv);
 
 
 /* sys-aot-check */

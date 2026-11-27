@@ -16,6 +16,26 @@ typedef struct AOTPageIndexEntry {
     uint32_t hash;
 } AOTPageIndexEntry;
 
+typedef struct AOTTUEntry {
+    uint64_t key;
+    uint32_t anchor;
+    uint32_t source;
+    uint32_t record_offset;
+    uint32_t member;
+} AOTTUEntry;
+
+typedef struct AOTTUDirectIndex {
+    const page_info_array_t *pages;
+    AOTTUEntry *entries;
+    uint32_t *bucket;
+    unsigned shift;
+} AOTTUDirectIndex;
+
+bool aot_build_tu_direct_index(AOTTUDirectIndex *index, const uint8_t *file,
+                               const page_info_array_t *pages);
+uint64_t aot_tu_entry_key(uint32_t page_hash, unsigned offset,
+                         uint64_t cs_base, uint32_t flags, uint32_t cflags);
+
 typedef struct AOTPublishedFile {
     struct rcu_head rcu;
     void *tb_ptr;
@@ -24,6 +44,8 @@ typedef struct AOTPublishedFile {
     uint32_t hash_size;
     uint32_t generation;
     bool has_native_core;
+    AOTEntryIndex entry_index;
+    AOTTUDirectIndex direct_index;
 } AOTPublishedFile;
 
 /* Cache file mappings, writer state and hash tables shared inside AOT SBT. */
