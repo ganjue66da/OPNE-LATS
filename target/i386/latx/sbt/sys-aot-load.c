@@ -939,6 +939,7 @@ static int aot_perf_repeat_index;
 static AotPerfCounters aot_perf_counters;
 
 static __thread tb_page_addr_t *aot_tu_locked_pages;
+static __thread tb_page_addr_t aot_tu_inline_locks[AOT_TU_MAX_PAGES];
 static __thread int aot_tu_locked_pages_num;
 
 #ifdef CONFIG_LATX_TU
@@ -1004,7 +1005,9 @@ static void aot_unlock_load_pages(tb_page_addr_t fallback_page)
         for (int i = aot_tu_locked_pages_num - 1; i >= 0; i--) {
             tb_unlock_page0(aot_tu_locked_pages[i]);
         }
-        g_free(aot_tu_locked_pages);
+        if (aot_tu_locked_pages != aot_tu_inline_locks) {
+            g_free(aot_tu_locked_pages);
+        }
         aot_tu_locked_pages = NULL;
         aot_tu_locked_pages_num = 0;
 #ifdef CONFIG_LATX_TU
@@ -2901,8 +2904,8 @@ static bool aot_lock_tu_dependencies(CPUState *cpu, vaddr anchor_page,
         aot_tu_head *tu_head, const tb_page_addr_t *extra_pages,
         unsigned extra_count)
 {
-    AOTTUPageDependency *deps;
-    tb_page_addr_t *phys_pages = NULL;
+    AOTTUPageDependency deps[AOT_TU_MAX_PAGES];
+    tb_page_addr_t *phys_pages;
     CPUArchState *env = cpu->env_ptr;
     aot_tu_page *pages = aot_tu_pages(tu_head);
     int deps_num = tu_head->page_count;
@@ -2914,10 +2917,11 @@ static bool aot_lock_tu_dependencies(CPUState *cpu, vaddr anchor_page,
     if (deps_num <= 0 || deps_num > AOT_TU_MAX_PAGES) {
         return false;
     }
-    deps = g_try_new(AOTTUPageDependency, deps_num);
-    phys_pages = g_try_new(tb_page_addr_t, (size_t)deps_num + extra_count);
-    if (!deps || !phys_pages) {
-        goto out;
+    phys_pages = extra_count ?
+        g_try_new(tb_page_addr_t, (size_t)deps_num + extra_count) :
+        aot_tu_inline_locks;
+    if (!phys_pages) {
+        return false;
     }
     for (int i = 0; i < deps_num; i++) {
         deps[i] = (AOTTUPageDependency) {
@@ -2959,7 +2963,9 @@ static bool aot_lock_tu_dependencies(CPUState *cpu, vaddr anchor_page,
         for (unsigned i = 0; i < extra_count; i++) {
             phys_pages[phys_num++] = extra_pages[i];
         }
-        qsort(phys_pages, phys_num, sizeof(*phys_pages), aot_phys_page_cmp);
+        if (phys_num > 1) {
+            qsort(phys_pages, phys_num, sizeof(*phys_pages), aot_phys_page_cmp);
+        }
         int unique_num = 0;
         for (int i = 0; i < phys_num; i++) {
             if (!unique_num || phys_pages[i] != phys_pages[unique_num - 1]) {
@@ -3013,8 +3019,9 @@ static bool aot_lock_tu_dependencies(CPUState *cpu, vaddr anchor_page,
     }
 
 out:
-    g_free(phys_pages);
-    g_free(deps);
+    if (phys_pages != aot_tu_inline_locks) {
+        g_free(phys_pages);
+    }
     return ok;
 }
 
