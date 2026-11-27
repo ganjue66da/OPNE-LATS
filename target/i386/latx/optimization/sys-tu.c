@@ -2864,6 +2864,12 @@ only_next_in_tu:
         goto no_one_in_tu;
     }
     if (tb_is_adjacent(tb, next_tb)) {
+#ifdef CONFIG_SOFTMMU
+        if (latxs_tr_generate_hot_conditional_exit(pir1, 1, jcc_op, cond0, cond1)) {
+            TU_EFLAG_OPT_GEN(tu_data);
+            return;
+        }
+#endif
         IR2_OPND next_label_opnd = latxs_ir2_opnd_new_label();
         IR2_OPCODE convert_op = bcc_opcode_convert(jcc_op);
 
@@ -2900,6 +2906,15 @@ only_target_in_tu:
         goto no_one_in_tu;
     }
     tb->s_data->tu_jmp[TU_TB_INDEX_NEXT] = TB_JMP_RESET_OFFSET_INVALID;
+
+#ifdef CONFIG_SOFTMMU
+    if (tb_is_adjacent(tb, target_tb) &&
+        latxs_tr_generate_hot_conditional_exit(pir1, 0,
+                bcc_opcode_convert(jcc_op), cond0, cond1)) {
+        TU_EFLAG_OPT_RESET(tu_data);
+        return;
+    }
+#endif
 
     tb->s_data->tu_jmp[TU_TB_INDEX_TARGET] =
         get_current_inst_addr(tb) - (uintptr_t)tb->tc.ptr;

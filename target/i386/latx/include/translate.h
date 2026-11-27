@@ -335,6 +335,10 @@ ADDR latxs_tr_cvt_cpu_addr_code(CPUX86State *, target_ulong, int *);
 
 /* End of TB related functions */
 void latxs_tr_generate_exit_tb(IR1_INST *branch, int succ_id);
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+bool latxs_tr_generate_hot_conditional_exit(IR1_INST *branch, int succ_id,
+        IR2_OPCODE opcode, IR2_OPND cond0, IR2_OPND cond1);
+#endif
 void latxs_false_tr_generate_exit_tb(IR1_INST *branch, int succ_id);
 #ifdef CONFIG_LATX_TU
 struct HrasIndirectCallLabels;

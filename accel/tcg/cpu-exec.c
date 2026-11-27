@@ -2014,6 +2014,12 @@ static void tb_add_jump(TranslationBlock *tb, int n,
     }
 
 #if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+    /* A large outlined tail may not fit this source's 16-bit patch offset.
+     * Its original checked fallback stays executable but cannot be linked. */
+    if (latxs_tu_full_tier(tb) &&
+        tb->jmp_insn_offset[n] == TB_JMP_OFFSET_INVALID) {
+        return;
+    }
     if (latx_aot_native_jump_target(tb_next) &&
         !latxs_aot_direct_call_entry(tb, n, tb_next)) {
         return;

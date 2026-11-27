@@ -235,9 +235,36 @@ def main() -> None:
                     args.runtime_checker)
 
     cache = bytearray(valid)
-    struct.pack_into("<I", cache, valid_offsets["tu"] + 32, 9)
+    struct.pack_into("<I", cache, valid_offsets["tu"] + 32,
+                     CHECKER.AOT_TU_MAX_PAGES + 1)
     expect_rejected("too many TU pages", cache, "invalid TU header",
                     args.runtime_checker)
+
+    # Marked cold and hot layouts use the same tail boundary. A cold TU may also
+    # contain multiple members and dependencies.
+    for heat in (CHECKER.AOT_TU_TIER_HOT, CHECKER.AOT_TU_TIER_COLD):
+        cache, offsets = make_cache(extra_tu_bytes=4)
+        struct.pack_into("<I", cache, offsets["tu"] + 36, heat | 4)
+        struct.pack_into("<i", cache, offsets["blocks"] + 136, 4)
+        assert CHECKER.parse_cache_bytes(cache) == (2, 1, 2, 1, 2)
+        if args.runtime_checker:
+            with tempfile.NamedTemporaryFile() as stream:
+                stream.write(cache)
+                stream.flush()
+                assert run_runtime_checker(args.runtime_checker,
+                                           Path(stream.name)).returncode == 0
+
+    for tier, diagnostic in (
+        (CHECKER.AOT_TU_TIER_COLD, "invalid TU tier"),
+        (CHECKER.AOT_TU_TIER_COLD | 4, "invalid hot TU tail"),
+        (CHECKER.AOT_TU_TIER_HOT, "invalid TU tier"),
+        (CHECKER.AOT_TU_TIER_HOT | 4, "invalid hot TU tail"),
+        (CHECKER.AOT_TU_TIER_MASK, "invalid TU tier"),
+    ):
+        cache = bytearray(valid)
+        struct.pack_into("<I", cache, valid_offsets["tu"] + 36, tier)
+        expect_rejected("invalid tier metadata", cache, diagnostic,
+                        args.runtime_checker)
 
     cache = bytearray(valid)
     struct.pack_into("<Q", cache, valid_offsets["ref"] + 8, TU_ID + 1)

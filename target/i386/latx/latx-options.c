@@ -1232,8 +1232,8 @@ static void latxs_arch_options_init(void)
 static void latxs_arch_options_check(void)
 {
     bool no_aot = !option_sys_aot && !option_aot_save && !option_aot_load;
-    bool hras_jit = no_aot && jit_tu_requested() && option_hamt &&
-                    option_tu_hras == 2;
+    bool hras_tu = jit_tu_requested() && option_hamt && option_tu_hras == 2;
+    bool hras_jit = no_aot && hras_tu;
     bool plain_tb = no_aot && !jit_tu_requested() && option_hamt &&
                     option_table_addr;
 
@@ -1259,7 +1259,10 @@ static void latxs_arch_options_check(void)
         option_int_opt == IRQ_CHECK_ASYNC_NOTIFY) {
         option_njc_source_jump = 0;
     }
-    if (!hras_jit || option_int_opt != IRQ_CHECK_BLOCK_END) {
+    /* Read-only hot AOT still compiles native TUs online. Only those
+     * emit the outlined IRQ exit; replay uses the saved machine code. */
+    if (!hras_tu || (!no_aot && !aot_hot_tu_lookup_enabled()) ||
+        option_int_opt != IRQ_CHECK_BLOCK_END) {
         option_irq_outline = 0;
     }
     if ((!hras_jit && !(option_hamt && aot_tu_enabled())) ||

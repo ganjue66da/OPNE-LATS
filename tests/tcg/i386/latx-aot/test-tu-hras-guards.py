@@ -592,7 +592,7 @@ local_c = r'''
 #define TU_TB_INDEX_TARGET 1
 #define TB_JMP_RESET_OFFSET_INVALID 65535
 static int option_tu_hras = 2, option_rastoptp = 1, option_soft_ras = 1;
-static int in_aot_translate, option_aot_save;
+static int in_aot_translate, option_aot_save, option_tiered;
 struct Data { uintptr_t tu_jmp[2]; uint32_t tu_link_ins; };
 typedef struct {
     struct { void *ptr; uintptr_t offset_in_tu; } tc; struct Data *s_data;
@@ -601,7 +601,7 @@ typedef struct {
 } TranslationBlock;
 typedef struct { TranslationBlock *curr_tb; bool target_in_current_tu; } ExitTBContext;
 typedef struct { bool emitted_interrupt_check; } ExitTBEmitState;
-typedef struct { bool conditional; } IR1_INST;
+typedef struct { bool conditional; uint64_t pc, target; } IR1_INST;
 static bool ir1_is_branch(IR1_INST *branch) { return branch->conditional; }
 static unsigned cursor;
 static uintptr_t get_current_inst_addr(TranslationBlock *tb)
@@ -623,10 +623,10 @@ local_c += r'''
 #define TU_TRANSLATE_FALLBACK 7
 static unsigned finished;
 static void latxs_tr_fini(void) { finished++; }
-static int check_span(int code_nr)
+static int check_span(int code_nr, bool deferred_exits)
 {
 '''
-start = tu.index('    if (code_nr >= 0 && !tu_hras_local_branches_fit(code_nr))')
+start = tu.index('    if (code_nr >= 0 && (!tu_hras_local_branches_fit(code_nr) ||')
 local_c += tu[start:tu.index('\n#if !defined(CONFIG_TCG_REGION_TREE_ENABLE)', start)]
 local_c += r'''
     return 0;
@@ -640,7 +640,7 @@ int main(void)
         .jmp_reset_offset = { 65535, 65535 } };
     ExitTBContext ctx = { &tb, true };
     ExitTBEmitState state = { true };
-    IR1_INST branch = { true };
+    IR1_INST branch = { .conditional = true, .pc = 0x5000, .target = 0x4800 };
     /* No cacheline phase adds a NOP or another branch to this local edge. */
     for (unsigned phase = 0; phase < 128; phase += 4) {
         cursor = phase / 4; count = 0;
@@ -678,14 +678,16 @@ int main(void)
     /* Every pair of words in a TU of at most 2^25 words fits signed B26. */
     for (int mode = 1; mode <= 2; mode++) {
         option_tu_hras = mode; finished = 0;
-        assert(check_span((1 << 25) - 1) == 0);
-        assert(check_span(1 << 25) == 0);
-        assert(check_span((1 << 25) + 1) == TU_TRANSLATE_FALLBACK);
+        assert(check_span((1 << 25) - 1, false) == 0);
+        assert(check_span(1 << 25, false) == 0);
+        assert(check_span((1 << 25) + 1, false) == TU_TRANSLATE_FALLBACK);
         assert(finished == 1);
-        assert(check_span(-1) == 0); /* keep existing assembly error handling */
+        assert(check_span(-1, false) == 0); /* keep existing assembly error handling */
     }
     option_tu_hras = 0;
-    assert(check_span(INT32_MAX) == 0);
+    assert(check_span(INT32_MAX, false) == 0);
+    assert(check_span(1 << 25, true) == 0);
+    assert(check_span((1 << 25) + 1, true) == TU_TRANSLATE_FALLBACK);
     uint32_t code[32];
     for (unsigned i = 0; i < 32; i++) code[i] = i;
     tb.tc.ptr = &code[10]; tb.tc.offset_in_tu = 40;
