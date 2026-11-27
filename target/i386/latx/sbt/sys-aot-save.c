@@ -2207,6 +2207,7 @@ static void aot_optimize_saved_user_aot(CPUState *cpu)
 static void aot_save_run_sync(int mtcc_id)
 {
     AOTSaveContext *ctx = aot_save_state_context();
+    int64_t started_us = option_verbose ? g_get_monotonic_time() : 0;
 
     fprintf(stderr, "[AOT][Shutdown] Synchronous save started\n");
     aot_save_context_begin_translate();
@@ -2235,6 +2236,8 @@ drain:
 out:
     aot_tu_merge_cpu = NULL;
     aot_save_context_end_translate(ctx);
+    aot_verbose_log("[AOT][Shutdown] Synchronous save finished in %" PRId64
+                    " us\n", g_get_monotonic_time() - started_us);
 }
 
 void aot_save_on_shutdown(void)
@@ -2342,6 +2345,7 @@ static void aot_save_child_main(void *opaque)
     uint32_t generated = 0;
     int merge_status = 0;
     sigset_t mask;
+    int64_t started_us = option_verbose ? g_get_monotonic_time() : 0;
 
     sigfillset(&mask);
     sigprocmask(SIG_BLOCK, &mask, NULL);
@@ -2350,8 +2354,9 @@ static void aot_save_child_main(void *opaque)
         close(job->completion_read_fd);
     }
     aot_save_child_detach(job);
-    aot_verbose_log("[AOT][Save pid=%d] Started%s\n", getpid(),
-            job->shutdown ? " (final snapshot)" : "");
+    aot_verbose_log("[AOT][Save pid=%d] Started%s mtcc=%d\n", getpid(),
+            job->shutdown ? " (final snapshot)" :
+            job->merge_only ? " (merge only)" : "", job->trigger.mtcc_id);
     if (job->previous_save_fd >= 0) {
         char unused;
         ssize_t ret;
@@ -2423,7 +2428,8 @@ merge:
         aot_optimize_saved_user_aot(offline_cpu);
     }
     aot_verbose_log("[AOT][Save pid=%d] Finished: files_mask=0x%x, "
-            "merge_status=%d\n", getpid(), generated, merge_status);
+            "merge_status=%d, elapsed_us=%" PRId64 "\n", getpid(), generated,
+            merge_status, g_get_monotonic_time() - started_us);
     _exit(AOT_CHILD_EXIT_BASE | generated | merge_status);
 }
 
@@ -2525,10 +2531,13 @@ void aot_save_on_tb_flush(int mtcc_id)
         .ctx = ctx,
         .trigger = trigger,
     };
+    int64_t fork_started_us = option_verbose ? g_get_monotonic_time() : 0;
     pid_t pid = aot_start_save_child(&child_job);
 
     if (pid > 0) {
         aot_runtime_save_set_child(pid);
+        aot_verbose_log("[AOT][Flush] mtcc=%d child=%d fork_us=%" PRId64 "\n",
+                mtcc_id, pid, g_get_monotonic_time() - fork_started_us);
     }
 
     if (pid < 0) {

@@ -1126,6 +1126,11 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
     }
     did_flush = true;
 
+#ifdef CONFIG_SOFTMMU
+    /* Capture the live TB table before resetting it. */
+    aot_save_on_tb_flush(-1);
+#endif
+
     CPU_FOREACH(cpu) {
         if (option_rastoptp) latxs_flush_soft_ras(cpu);
         tcg_flush_jmp_cache(cpu);
@@ -1161,7 +1166,6 @@ static void do_tb_flush_mtcc(CPUState *cpu, run_on_cpu_data data)
     uint32_t count = data.host_ulong & (uint64_t)0xffffffff;
     uint32_t mtcc_id = (data.host_ulong >> 32) & (uint64_t)0xffffffff;
 
-    aot_save_on_tb_flush(mtcc_id);
     bool did_flush = false;
 
     mmap_lock();
@@ -1170,6 +1174,8 @@ static void do_tb_flush_mtcc(CPUState *cpu, run_on_cpu_data data)
         goto done;
     }
     did_flush = true;
+
+    aot_save_on_tb_flush(mtcc_id);
 
 #ifdef CONFIG_LATX_PRINT
     printf("%s tb flush mtcc %d count %d\n", __func__,
@@ -1220,7 +1226,10 @@ void tb_flush(CPUState *cpu)
     if (tcg_enabled()) {
         unsigned tb_flush_count = qatomic_read(&tb_ctx.tb_flush_count);
 
-        if (cpu_in_serial_context(cpu)) {
+        /* A save can fork, so defer it until the caller has left RCU. */
+        if (cpu_in_serial_context(cpu) &&
+            (!option_sys_aot || !option_aot_save || !option_aot_fork ||
+             get_ptr_rcu_reader()->depth == 0)) {
             do_tb_flush(cpu, RUN_ON_CPU_HOST_INT(tb_flush_count));
         } else {
             async_safe_run_on_cpu(cpu, do_tb_flush,
