@@ -4386,6 +4386,13 @@ TranslationBlock *load_aot_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
 }
 #endif
 
+bool aot_user_can_replace_live_tb(void)
+{
+    const AOTPublishedFile *file = qatomic_rcu_read(&user_aot_file);
+
+    return file && file->has_native_core;
+}
+
 static bool aot_load_select_index(uint32_t flags,
         AOTLoadIndexSelection *selection)
 {

@@ -101,6 +101,8 @@ uint64_t find_page(ADDR hva);
 int recover_tb_head(TranslationBlock *curr_tb, aot_block *aot_tb);
 TranslationBlock *load_aot(CPUState *cpu, vaddr pc, uint64_t cs_base,
         uint32_t flags, int cflags, ENV *lsenv);
+/* Callers inspect the published user file in the vCPU RCU read section. */
+bool aot_user_can_replace_live_tb(void);
 void check_aot_tb(TranslationBlock *curr_tb, TranslationBlock *tmp_tb);
 bool check_ir2(TranslationBlock *curr_tb, aot_block *file_tb);
 void aot_init(void);

@@ -842,6 +842,17 @@ static void latx_aot_check_flush(CPUState *cpu, unsigned mtcc,
     }
 }
 
+static bool latx_aot_retry_live_tu(const TranslationBlock *tb, uint32_t flags)
+{
+    /*
+     * Ordinary AOT returns an existing public TB. Only a cache containing
+     * native cores can replace a live JIT entry.
+     */
+    return tb && option_aot_load && aot_tu_enabled() &&
+           (flags & HF_CPL_MASK) == HF_CPL_MASK &&
+           !(tb->bool_flags & IS_AOT_TB) && aot_user_can_replace_live_tb();
+}
+
 static bool latx_aot_native_jump_target(const TranslationBlock *tb)
 {
     return tb && aot_tu_enabled() && hamt_enabled() && hamt_mode_dmw() &&
@@ -907,8 +918,7 @@ static const void *latx_helper_lookup_tb_hashtable_impl(void *_env,
         if (pc_match &&
             cached->cs_base == cs_base && cached->flags == flags &&
             tb_cflags(cached) == cflags && !tb_is_lookup_private(cached) &&
-            (!aot_tu_enabled() || (flags & HF_CPL_MASK) != HF_CPL_MASK ||
-             (cached->bool_flags & IS_AOT_TB))) {
+            !latx_aot_retry_live_tu(cached, flags)) {
             hint = cached;
         }
     }
@@ -920,9 +930,8 @@ static const void *latx_helper_lookup_tb_hashtable_impl(void *_env,
         tb = NULL;
     }
 #if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
-    /* Both CALL and ordinary JMP misses can load an existing AOT target. */
-    if ((!tb || ((flags & HF_CPL_MASK) == HF_CPL_MASK &&
-                  aot_tu_enabled() && !(tb->bool_flags & IS_AOT_TB))) &&
+    /* A miss may still load an existing AOT target. */
+    if ((!tb || latx_aot_retry_live_tu(tb, flags)) &&
         QTAILQ_EMPTY(&cpu->breakpoints) &&
         !(env->hflags & HF_FORCE_TB_MODE) &&
         !(cflags & (CF_INVALID | CF_NO_ACTIVE | CF_SINGLE_STEP | CF_USE_ICOUNT))) {
@@ -2514,9 +2523,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             tb = cpu_tb_lookup(cpu, pc, cs_base, &flags, cflags);
 
             bool retry_aot = tb == NULL;
-#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
-            retry_aot |= tb && (flags & HF_CPL_MASK) == HF_CPL_MASK &&
-                aot_tu_enabled() && !(tb->bool_flags & IS_AOT_TB);
+#ifdef CONFIG_LATX_TU
+            retry_aot |= latx_aot_retry_live_tu(tb, flags);
 #endif
             if (retry_aot && !(flags & HF_FORCE_TB_MODE)) {
                 TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
