@@ -869,22 +869,24 @@ int split_tb_base_stat;
 
 static bool alloc_tb_gen_buffer(size_t size)
 {
+    /* Compact TB references keep only the low 32 bits. All MTCC pools
+     * must fit in the one window whose high bits the decoder restores. */
+    void *hint = size <= UINT64_C(1) << 32 ?
+                 (void *)(uintptr_t)SPLIT_TB_BASE : NULL;
     void *buf;
     int i;
     size_t buf_size;
 
-    buf = mmap((void*)SPLIT_TB_BASE, size, PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if ((uint64_t)buf != SPLIT_TB_BASE) {
-        split_tb_base_stat = 0;
+    buf = mmap(hint, size, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED && hint) {
         buf = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    } else {
-        split_tb_base_stat = 1;
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     }
     if (buf == MAP_FAILED) {
         return false;
     }
+    split_tb_base_stat = hint && buf == hint;
 #ifdef CONFIG_LATX_PRINT
     printf("%s:%d split tb %p stat %x\n", __func__, __LINE__,
             buf, split_tb_base_stat);

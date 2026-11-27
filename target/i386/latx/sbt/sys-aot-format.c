@@ -17,6 +17,7 @@
 #include "lats/aot-system.h"
 #include "qemu/bitops.h"
 #include "qemu/xxhash.h"
+#include "tcg/tcg-split-tb.h"
 
 /* cross_page */
 /* instptn */
@@ -92,6 +93,7 @@
 #define AOT_NJC_INLINE_LAYOUT_CODEGEN (UINT32_C(1) << 26)
 #define AOT_PCID_ASID_CODEGEN (UINT32_C(1) << 27)
 #define AOT_PCID_CACHE_CODEGEN (UINT32_C(1) << 28)
+#define AOT_TB_COMPACT_POINTER_CODEGEN (UINT32_C(1) << 29)
 
 /* Bits 6 and 7 were unused counter options, never emitted in the flags. */
 #define SHBR_LEVEL_SHIFT 6
@@ -242,6 +244,11 @@ static uint32_t get_aot_tu_codegen_flags(uint32_t aot_mode)
     /* The r2 convention also changes plain AOT TBs and helper boundaries. */
     uint32_t flags = option_rastoptp ? AOT_RAS_TP_CODEGEN : 0;
 
+    /* The TB metadata mapping can change the pointer convention in both
+     * core and user code even with the same split-TB option. */
+    if (option_split_tb && split_tb_base_ok()) {
+        flags |= AOT_TB_COMPACT_POINTER_CODEGEN;
+    }
     /* Inline DMW helper returns restore either a constant or a vCPU ASID. */
     if (option_pcid_asid) {
         flags |= AOT_PCID_ASID_CODEGEN;

@@ -3910,8 +3910,6 @@ void qemu_init(int argc, char **argv)
     latx_parse_env_options();
     latxs_options_init2();
 
-    aot_init();
-
     if (option_tb_record && option_tb_record_path) {
         if (tb_record_init(option_tb_record_path) < 0) {
             error_report("Failed to initialize TB recording: %s", strerror(errno));
@@ -3975,6 +3973,9 @@ void qemu_init(int argc, char **argv)
     configure_accelerators(argv[0]);
     latxs_verbose_tcg_options();
     phase_advance(PHASE_ACCEL_CREATED);
+
+    /* AOT code validation depends on the allocated TB pointer window. */
+    aot_init();
 
     /*
      * Beware, QOM objects created before this point miss global and

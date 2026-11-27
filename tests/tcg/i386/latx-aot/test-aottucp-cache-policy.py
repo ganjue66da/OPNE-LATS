@@ -34,7 +34,7 @@ read_tail = function("aot_tail *get_aot_tail(").replace(
 codegen = (function("static uint32_t get_aot_tu_codegen_flags(")
            if "static uint32_t get_aot_tu_codegen_flags(" in source else "")
 defines = "\n".join(re.findall(r"^#define .*", source, re.M))
-options = sorted(set(re.findall(r"\boption_\w+", flags + integrity + codegen)) |
+options = sorted(set(re.findall(r"\boption_\w+", flags + integrity + codegen + save_tail)) |
                  {"option_aot_cross_page_tu", "option_pcid_asid"})
 prefix = r'''
 #define _POSIX_C_SOURCE 200809L
@@ -45,6 +45,8 @@ prefix = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "tcg/tcg-split-tb.h"
+int split_tb_base_stat;
 typedef uint64_t uint64;
 #define AOT_USER 2
 #define AOT_CORE 1
@@ -164,6 +166,22 @@ int main(void) {
         }
     }
     option_pcid_cache = 0;
+    /* Both core and user code embed the mapped TB pointer convention. */
+    option_split_tb = 1;
+    for (int mode = AOT_CORE; mode <= AOT_USER; mode++) {
+        for (int before = 0; before <= 1; before++) {
+            split_tb_base_stat = before;
+            out_tb_file = tmpfile();
+            assert(out_tb_file && save_aot_tail(1, 1, mode));
+            assert(fflush(out_tb_file) == 0);
+            int fd = fileno(out_tb_file);
+            assert(test_integrity(fd, mode));
+            split_tb_base_stat = !before;
+            assert(!test_integrity(fd, mode));
+            fclose(out_tb_file);
+        }
+    }
+    split_tb_base_stat = option_split_tb = 0;
     /* Changing the IRQ layout changes only saved user TU code. */
     option_rastoptp = 0;
     for (int tu = 0; tu <= 1; tu++) {
@@ -332,13 +350,15 @@ with tempfile.TemporaryDirectory(prefix="aottucp-policy-") as directory:
                     "\n" + codegen + flags + read_tail + save_tail + integrity + main)
     for enabled in (0, 1):
         command = shlex.split(os.environ.get("CC", "cc"))
-        command += ["-std=c11", f"-DHAVE_TU={enabled}"]
+        command += ["-std=c11", f"-DHAVE_TU={enabled}",
+                    "-I", str(root / "include")]
         if enabled:
             command += ["-DCONFIG_LATX_TU"]
         subprocess.run(command + [str(test), "-o", str(path / "test")],
                        check=True)
         subprocess.run([str(path / "test")], check=True, capture_output=True)
         print(f"PASS: pcidasid saved core/user tail identity; TU={enabled}")
+        print(f"PASS: core/user TB pointer convention identity; TU={enabled}")
         print("PASS: aottucp transitions, legacy rejection, scope; "
               f"TU={enabled}")
         print(f"PASS: TB/TU fast/gen identity and legacy policy; TU={enabled}")
