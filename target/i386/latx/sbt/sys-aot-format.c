@@ -1596,12 +1596,13 @@ static bool aot_native_complete_layout_valid(const aot_tu_head *tu,
 }
 
 static bool aot_native_layout_valid(const aot_tu_head *tu,
-                                    const aot_block *blocks)
+        const aot_block *blocks, bool *has_native_core)
 {
     const uint8_t *code = (const uint8_t *)(blocks + tu->tb_count);
     uint64_t code_size = blocks[0].tu_size;
     const aot_rel *rels = (const void *)(code + code_size);
     uint64_t original_end = 0;
+    bool native_core = false;
     for (uint32_t j = 0; j < tu->rel_count; j++) {
         if (rels[j].kind != AOT_NATIVE_ENTRY &&
             rels[j].kind != AOT_NATIVE_CALL &&
@@ -1620,6 +1621,7 @@ static bool aot_native_layout_valid(const aot_tu_head *tu,
         if (owners != 1) {
             return false;
         }
+        native_core |= rels[j].kind == AOT_NATIVE_CORE;
     }
     for (uint32_t i = 0; i < tu->tb_count; i++) {
         original_end = MAX(original_end, blocks[i].tc.offset_in_tu +
@@ -1706,7 +1708,13 @@ static bool aot_native_layout_valid(const aot_tu_head *tu,
             }
         }
     }
-    return aot_native_complete_layout_valid(tu, blocks, original_end);
+    if (!aot_native_complete_layout_valid(tu, blocks, original_end)) {
+        return false;
+    }
+    if (has_native_core && native_core) {
+        *has_native_core = true;
+    }
+    return true;
 }
 #endif
 
@@ -1818,7 +1826,8 @@ static bool aot_ras_tp_relocs_valid(const aot_block *block,
     return !block->inst_ptr_offset || (source_count == 1 && repair_count == 1);
 }
 
-bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
+bool validate_aot_layout_with_native_core(const void *mem_ptr,
+        uint64_t file_size, bool *has_native_core)
 {
     size_t page_info_size;
     const uint8_t *file = mem_ptr;
@@ -1828,6 +1837,7 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
     uint64_t expected_offset = 0;
     const uint32_t min_page_size = sizeof(page_head) + TARGET_PAGE_SIZE;
     bool tu_format;
+    bool native_core = false;
 
     if (file_size < sizeof(aot_tail)) {
         return false;
@@ -2086,7 +2096,7 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
                         return false;
                     }
                 }
-                if (!aot_native_layout_valid(tu, blocks)) {
+                if (!aot_native_layout_valid(tu, blocks, &native_core)) {
                     fprintf(stderr, "[AOT] Layout: invalid native leaf metadata\n");
                     return false;
                 }
@@ -2165,8 +2175,19 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
         expected_offset = page_end;
     }
 
-    return expected_offset == page_data_size &&
-        (!tu_format || validate_aot_tu_references(file, info_array));
+    if (expected_offset != page_data_size ||
+            (tu_format && !validate_aot_tu_references(file, info_array))) {
+        return false;
+    }
+    if (has_native_core) {
+        *has_native_core = native_core;
+    }
+    return true;
+}
+
+bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
+{
+    return validate_aot_layout_with_native_core(mem_ptr, file_size, NULL);
 }
 
 static uint32_t hash_5_to_32(uint32_t a, uint32_t b, uint32_t c, uint32_t d,

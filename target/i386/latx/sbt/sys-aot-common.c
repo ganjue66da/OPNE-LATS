@@ -225,9 +225,11 @@ bool aot_file_writer_commit(AOTFileWriter *writer)
     return success;
 }
 
-void *load_file_to_mem(char *file_name, uint64_t *size, uint32_t aot_mode)
+void *load_file_to_mem_with_native_core(const char *file_name, uint64_t *size,
+        uint32_t aot_mode, bool remove_invalid, bool *has_native_core)
 {
     struct stat sb;
+    void *mem_ptr = MAP_FAILED;
     int fd = open(file_name, O_RDONLY);
     if (fd == -1) {
         fprintf(stderr, "[AOT] File: open %s failed\n", file_name);
@@ -244,11 +246,9 @@ void *load_file_to_mem(char *file_name, uint64_t *size, uint32_t aot_mode)
     }
     if (sb.st_size < sizeof(aot_tail)) {
         fprintf(stderr, "[AOT] File: truncated file: %s\n", file_name);
-        remove(file_name);
-        close(fd);
-        return NULL;
+        goto invalid;
     }
-    void *mem_ptr = mmap(NULL, sb.st_size, PROT_READ | PROT_WRITE,
+    mem_ptr = mmap(NULL, sb.st_size, PROT_READ | PROT_WRITE,
             MAP_PRIVATE, fd, 0);
     if (mem_ptr == MAP_FAILED) {
         fprintf(stderr, "[AOT] File: mmap failed, errno=%d, err_msg=\"%s\", line:%d\n",
@@ -256,21 +256,33 @@ void *load_file_to_mem(char *file_name, uint64_t *size, uint32_t aot_mode)
         close(fd);
         return NULL;
     }
-    if (!validate_aot_layout(mem_ptr, sb.st_size)) {
+    if (!validate_aot_layout_with_native_core(mem_ptr, sb.st_size,
+                                               has_native_core)) {
         fprintf(stderr, "[AOT] File: invalid layout: %s\n", file_name);
-        munmap(mem_ptr, sb.st_size);
-        remove(file_name);
-        close(fd);
-        return NULL;
+        goto invalid;
     }
     if (!test_integrity(fd, aot_mode)) {
         fprintf(stderr, "[AOT] File: integrity check failed: %s\n", file_name);
-        munmap(mem_ptr, sb.st_size);
-        remove(file_name);
-        close(fd);
-        return NULL;
+        goto invalid;
     }
     *size = sb.st_size;
     close(fd);
     return mem_ptr;
+
+invalid:
+    if (mem_ptr != MAP_FAILED) {
+        munmap(mem_ptr, sb.st_size);
+    }
+    if (remove_invalid) {
+        remove(file_name);
+    }
+    close(fd);
+    return NULL;
+}
+
+void *load_file_to_mem(const char *file_name, uint64_t *size,
+                       uint32_t aot_mode, bool remove_invalid)
+{
+    return load_file_to_mem_with_native_core(file_name, size, aot_mode,
+                                             remove_invalid, NULL);
 }

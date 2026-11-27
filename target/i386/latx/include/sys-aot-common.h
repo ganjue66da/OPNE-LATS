@@ -28,7 +28,10 @@ void aot_file_writer_init(AOTFileWriter *writer, const char *file_path,
 FILE *aot_file_writer_open(AOTFileWriter *writer);
 void aot_file_writer_abort(AOTFileWriter *writer);
 bool aot_file_writer_commit(AOTFileWriter *writer);
-void *load_file_to_mem(char *file_name, uint64_t *size, uint32_t aot_mode);
+void *load_file_to_mem(const char *file_name, uint64_t *size,
+                       uint32_t aot_mode, bool remove_invalid);
+void *load_file_to_mem_with_native_core(const char *file_name, uint64_t *size,
+        uint32_t aot_mode, bool remove_invalid, bool *has_native_core);
 FILE *aot_open_spool_file(void);
 #ifdef CONFIG_SOFTMMU
 bool aot_host_pc_in_main_ram(void *host_pc);

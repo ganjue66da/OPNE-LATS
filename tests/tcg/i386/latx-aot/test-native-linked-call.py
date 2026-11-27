@@ -42,8 +42,8 @@ def extract_fn(src: str, name: str) -> str:
 fmt_chunk = extract_between(
     fmt_src,
     "static bool aot_reloc_slots_valid(const aot_rel *rel)",
-    "    return aot_native_complete_layout_valid(tu, blocks, original_end);\n}",
-)
+    "\n#endif\n\nstatic bool aot_ras_tp_control_overlap",
+).rsplit("\n#endif", 1)[0]
 
 fmt_program = (
     r"""
@@ -216,38 +216,52 @@ int main(void)
     build_valid_linked_tu(buf, false);
     aot_tu_head *tu = (void *)buf;
     aot_block *blocks = (void *)((aot_tu_page *)(tu + 1) + 1);
-    assert(aot_native_layout_valid(tu, blocks));
+    bool has_native_core = false;
+    assert(aot_native_layout_valid(tu, blocks, &has_native_core));
+    assert(has_native_core);
+
+    /* The same validated file may mix ordinary and replaceable TUs. */
+    tu->rel_count = 0;
+    blocks[0].rel_start = -1;
+    blocks[0].rel_end = -2;
+    blocks[0].tu_size = blocks[0].ir2_num * 4;
+    assert(aot_native_layout_valid(tu, blocks, &has_native_core));
+    assert(has_native_core);
+    has_native_core = false;
+    assert(aot_native_layout_valid(tu, blocks, &has_native_core));
+    assert(!has_native_core);
 
     /* Valid leaf dual-entry core with AOT_NATIVE_RET_MISS */
     build_valid_linked_tu(buf, true);
-    assert(aot_native_layout_valid(tu, blocks));
+    assert(aot_native_layout_valid(tu, blocks, &has_native_core));
+    assert(has_native_core);
 
     /* Reject corrupted F_compat word */
     build_valid_linked_tu(buf, false);
     uint32_t *body = (uint32_t *)(blocks + 1) + 2;
     body[3] ^= 4U;
-    assert(!aot_native_layout_valid(tu, blocks));
+    assert(!aot_native_layout_valid(tu, blocks, NULL));
 
     /* Reject zero-frame AOT_NATIVE_LINKED_CALL */
     build_valid_linked_tu(buf, false);
     NativeRecoverHeader *hdr = (void *)((uint8_t *)body + 24 * 4);
     hdr->frame_bytes = 0;
-    assert(!aot_native_layout_valid(tu, blocks));
+    assert(!aot_native_layout_valid(tu, blocks, NULL));
 
     /* Reject missing lu52i.d sp, sp, 0x900 at slot + 4 */
     build_valid_linked_tu(buf, false);
     body[9] = 0x03400000U;
-    assert(!aot_native_layout_valid(tu, blocks));
+    assert(!aot_native_layout_valid(tu, blocks, NULL));
 
     /* Reject unexpected BL inside F_compat */
     build_valid_linked_tu(buf, false);
     body[5] = encode_b(0x54000000U, 8 + 5 * 4, 40);
-    assert(!aot_native_layout_valid(tu, blocks));
+    assert(!aot_native_layout_valid(tu, blocks, NULL));
 
     /* Reject internal branch targeting continuation (slot + 4) */
     build_valid_linked_tu(buf, false);
     body[10] = encode_b(0x50000000U, 8 + 10 * 4, 44);
-    assert(!aot_native_layout_valid(tu, blocks));
+    assert(!aot_native_layout_valid(tu, blocks, NULL));
 
     /* OSR header & TU member validation */
     {
@@ -298,7 +312,7 @@ int main(void)
         NativeRecoverHeader *lhdr = (void *)((uint8_t *)body + 14 * 4);
         lhdr->osr_count = 1;
         lhdr->osr_guest_offsets[0] = 32;
-        assert(!aot_native_layout_valid(tu, blocks));
+        assert(!aot_native_layout_valid(tu, blocks, NULL));
     }
 
     puts("PASS: sys-aot-format linked call & dual-entry validation");

@@ -23,6 +23,7 @@ typedef struct AOTPublishedFile {
     AOTPageIndexEntry *hash_table;
     uint32_t hash_size;
     uint32_t generation;
+    bool has_native_core;
 } AOTPublishedFile;
 
 /* Cache file mappings, writer state and hash tables shared inside AOT SBT. */

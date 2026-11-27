@@ -610,8 +610,10 @@ static int aot_merge_file(const char *file_name, uint32_t aot_mode)
         goto exit_locked;
     }
 
-    ctx.input[0] = load_file_to_mem(file_name2, &ctx.input_size[0], aot_mode);
-    ctx.input[1] = load_file_to_mem(file_name1, &ctx.input_size[1], aot_mode);
+    ctx.input[0] = load_file_to_mem(file_name2, &ctx.input_size[0],
+                                    aot_mode, true);
+    ctx.input[1] = load_file_to_mem(file_name1, &ctx.input_size[1],
+                                    aot_mode, true);
     uint64_t file1_size = ctx.input_size[0], file2_size = ctx.input_size[1];
     uintptr_t file1_ptr = (uintptr_t)ctx.input[0];
     uintptr_t file2_ptr = (uintptr_t)ctx.input[1];

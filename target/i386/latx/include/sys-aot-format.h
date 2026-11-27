@@ -33,6 +33,8 @@
 aot_tail *get_aot_tail(int fd);
 bool test_integrity(int fd, uint32_t aot_mode);
 bool validate_aot_layout(const void *mem_ptr, uint64_t file_size);
+bool validate_aot_layout_with_native_core(const void *mem_ptr,
+        uint64_t file_size, bool *has_native_core);
 bool save_aot_tail(int page_num, int tb_num, uint32_t aot_mode);
 uint32_t get_page_hash(uint32_t *guest_code);
 uint64_t get_page_fingerprint(const void *guest_code);

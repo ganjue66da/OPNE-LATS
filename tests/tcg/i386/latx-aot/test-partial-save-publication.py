@@ -32,7 +32,7 @@ program = r'''
 #define AOT_CHILD_EXIT_BASE 64
 typedef struct { uint64_t size; } AOTPublishedFile;
 static AOTPublishedFile committed = {100};
-static int option_verbose, option_aot_load, option_aot_save = 1;
+static int option_verbose, option_aot_load = 1, option_aot_save = 1;
 static uint32_t notifications, available;
 static int loads;
 static bool cross_tu;

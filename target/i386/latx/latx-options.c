@@ -1083,6 +1083,14 @@ QemuOptsList qemu_latx_opts = {
             .type = QEMU_OPT_NUMBER,
             .help = "aot optimization",
         }, {
+            .name = "aotsave",
+            .type = QEMU_OPT_BOOL,
+            .help = "save an AOT cache when aotsys is enabled",
+        }, {
+            .name = "aotload",
+            .type = QEMU_OPT_BOOL,
+            .help = "load an AOT cache when aotsys is enabled",
+        }, {
             .name = "aotgprhb",
             .type = QEMU_OPT_BOOL,
             .help = "AOT GPR high-bits optimization",
@@ -1627,6 +1635,11 @@ void latx_parse_options(QemuOpts *opts)
     parse_options_bool("waitaot", option_wait_aot);
     parse_options_bool("llvmaot", option_llvm_aot);
     parse_options_bool("aotsys", option_aot_load);
+    parse_options_bool("aotsave", option_aot_save);
+    parse_options_bool("aotload", option_aot_load);
+    if (!option_sys_aot) {
+        option_aot_save = option_aot_load = 0;
+    }
     parse_options_bool("aotgprhb", option_aot_gpr_highbits);
     parse_options_bool("tugprhb", option_tu_gpr_highbits);
     parse_options_bool("lasx", option_enable_lasx);

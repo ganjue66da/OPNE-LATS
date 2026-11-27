@@ -1465,6 +1465,10 @@ AOTPublishedFile *load_aot_file(const char *file_name, uint32_t aot_mode)
     uint64_t mmap_begin = perf_enabled ? aot_perf_now_ns() : 0;
     uint64_t index_begin;
     AOTLoadedFileIndex index = { 0 };
+    bool has_native_core;
+    const bool writable = option_aot_save;
+    int lockfd = -1;
+    char *aot_file_lock = NULL;
 
     size_t aot_file_name_len = strlen(aot_file_path) + strlen(file_name) + 1;
     char *aot_file_name = malloc(aot_file_name_len);
@@ -1473,32 +1477,40 @@ AOTPublishedFile *load_aot_file(const char *file_name, uint32_t aot_mode)
         return NULL;
     }
     snprintf(aot_file_name, aot_file_name_len, "%s%s", aot_file_path, file_name);
-    if (access(aot_file_name, 0) < 0) {
-        goto fail_no_lock;
+    if (access(aot_file_name, F_OK) < 0) {
+        goto out;
     }
 
-    int lockfd = -1;
-    char *aot_file_lock = gen_file_lock(aot_file_name);
-    if (!aot_file_lock) {
-        goto fail_no_lock;
-    }
-    if (file_lock(aot_file_lock, &lockfd, F_RDLCK, false) < 0) {
-        if (lockfd >= 0) {
-            close(lockfd);
+    /* Read-only readers can map a snapshot without creating a lock file:
+     * writers publish complete files by rename, never by editing in place.
+     * Take the lock when validation is allowed to remove an invalid file.
+     */
+    if (writable) {
+        aot_file_lock = gen_file_lock(aot_file_name);
+        if (!aot_file_lock) {
+            goto out;
         }
-        goto fail_lock;
+        if (file_lock(aot_file_lock, &lockfd, F_RDLCK, false) < 0) {
+            if (lockfd >= 0) {
+                close(lockfd);
+                lockfd = -1;
+            }
+            goto out;
+        }
     }
 
-    mem_ptr = load_file_to_mem(aot_file_name, &size, aot_mode);
+    mem_ptr = load_file_to_mem_with_native_core(aot_file_name, &size,
+                                               aot_mode, writable,
+                                               &has_native_core);
     if (!mem_ptr) {
         aot_perf_record_load_file(aot_mode, aot_file_name, size, 0, 0,
                 false, perf_enabled ? aot_perf_now_ns() - mmap_begin : 0);
-        goto fail;
+        goto out;
     }
 
     if (!aot_load_file_validate_index(mem_ptr, size, &index) ||
             !aot_load_file_prepare_hash(&index)) {
-        goto fail;
+        goto out;
     }
 
     aot_perf_record_load_file(aot_mode, aot_file_name, size,
@@ -1512,10 +1524,11 @@ AOTPublishedFile *load_aot_file(const char *file_name, uint32_t aot_mode)
             perf_enabled ? aot_perf_now_ns() - index_begin : 0);
     published = g_try_new0(AOTPublishedFile, 1);
     if (!published) {
-        goto fail;
+        goto out;
     }
     published->tb_ptr = mem_ptr;
     published->size = size;
+    published->has_native_core = has_native_core;
     published->hash_table = index.hash_table;
     published->hash_size = index.hash_size;
     published->generation = aot_alloc_file_generation();
@@ -1524,30 +1537,18 @@ AOTPublishedFile *load_aot_file(const char *file_name, uint32_t aot_mode)
     aot_verbose_log("[AOT][Load] Opened: %s, pages=%u, hash_size=%u\n",
             aot_file_name, index.page_num, index.hash_size);
 
-    flock_set(lockfd, F_UNLCK, true);
-    close(lockfd);
+out:
+    if (lockfd >= 0) {
+        flock_set(lockfd, F_UNLCK, true);
+        close(lockfd);
+    }
     free(aot_file_lock);
     free(aot_file_name);
-    return published;
-
-fail:
-    flock_set(lockfd, F_UNLCK, true);
-    close(lockfd);
-    free(aot_file_lock);
     free(index.hash_table);
-    free(published);
-    if (mem_ptr) {
+    if (!published && mem_ptr) {
         munmap(mem_ptr, size);
     }
-    remove(aot_file_name);
-    free(aot_file_name);
-    return NULL;
-
-fail_lock:
-    free(aot_file_lock);
-fail_no_lock:
-    free(aot_file_name);
-    return NULL;
+    return published;
 }
 
 /* __thread bool aot_load_ok; */

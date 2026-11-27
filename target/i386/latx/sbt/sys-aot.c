@@ -92,23 +92,36 @@ static void aot_file_init(void)
         snprintf(aot_file_path, PATH_MAX, "%s", "/.cache/latx/sys/");
     }
 #endif
+    const char *cache_dir = getenv("LATS_AOT_CACHE_DIR");
+    if (cache_dir && cache_dir[0]) {
+        if (snprintf(aot_file_path, PATH_MAX, "%s/", cache_dir) >= PATH_MAX) {
+            fprintf(stderr, "AOT cache directory is too long\n");
+            exit(EXIT_FAILURE);
+        }
+    }
     aot_file_path[PATH_MAX - 1] = 0;
-    for (int i = 0; i < strlen(aot_file_path); i++) {
-        if (aot_file_path[i] == '/') {
-            int ret = 0;
-            aot_file_path[i] = '\0';
-            if (strlen(aot_file_path) && access(aot_file_path, R_OK) < 0) {
-                ret = mkdir(aot_file_path, 0777);
-                if (ret) {
-                    fprintf(stderr, "create aot dir fail\n");
+    if (option_aot_save) {
+        for (int i = 0; i < strlen(aot_file_path); i++) {
+            if (aot_file_path[i] == '/') {
+                int ret = 0;
+                aot_file_path[i] = '\0';
+                if (strlen(aot_file_path) && access(aot_file_path, R_OK) < 0) {
+                    ret = mkdir(aot_file_path, 0777);
+                    if (ret) {
+                        fprintf(stderr, "create aot dir fail\n");
+                    }
                 }
+                aot_file_path[i] = '/';
             }
-            aot_file_path[i] = '/';
         }
     }
 
     core_aot_file = NULL;
     user_aot_file = NULL;
+
+    if (!option_aot_load) {
+        return;
+    }
 
     bool loaded_any = false;
     core_aot_file = load_aot_file("sys-aot-core", AOT_CORE);
@@ -159,7 +172,10 @@ void aot_init(void)
     aot_reloc_init();
     pthread_mutex_init(&out_file_lock, NULL);
     aot_initialized = true;
-    aot_merger_start();
+    /* Loading a snapshot does not require a writer or background merge. */
+    if (option_aot_save) {
+        aot_merger_start();
+    }
 }
 
 void aot_shutdown(void)

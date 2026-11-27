@@ -607,6 +607,8 @@ static void start_scheduler(CPUState *cpu)
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
         return;
     }
+    /* qemu_init used aotsys=0; this fixture tests reload and publication. */
+    option_aot_load = 1;
     aot_merger_start();
     if (g_getenv("AOT_TEST_SHUTDOWN")) {
         aot_request_tu_merge(true);
