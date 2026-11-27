@@ -382,6 +382,17 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
         return -1;
     }
 
+#ifdef CONFIG_SOFTMMU
+    /* A trailing Quicktrans counter stub runs before the first guest insn.
+     * Reuse that instruction's normal recovery state, never the final insn
+     * merely because the stub is stored after the body. */
+    if (tb->quicktrans && tb->tier_counter_offset != TB_JMP_OFFSET_INVALID &&
+        host_pc >= iter_pc + tb->tier_counter_end &&
+        host_pc < iter_pc + tb->ir2_num * 4) {
+        host_pc = iter_pc;
+    }
+#endif
+
     memset(data, 0, sizeof(uint64_t) * TARGET_INSN_START_WORDS);
     if (!(tb_cflags(tb) & CF_PCREL)) {
         data[0] = tb->pc;
@@ -427,7 +438,7 @@ void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
     }
 
     CPUArchState *env = cpu->env_ptr;
-    if (option_pushpop && (tb->flags & HF_CPL_MASK)) {
+    if (option_pushpop && (tb->flags & HF_CPL_MASK) && !tb->quicktrans) {
         int *opt = tb_opt_ptr(tb);
         int exec_nums = tb->icount - insns_left;
 

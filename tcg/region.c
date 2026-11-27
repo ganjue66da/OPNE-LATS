@@ -1132,7 +1132,8 @@ void *region_alloc_push_pop_data(TranslationBlock *tb, uint32_t mtcc, int ir1_nr
     return opt;
 }
 
-void *region_alloc_search(TranslationBlock *tb, uint32_t mtcc)
+void *region_alloc_search_size(TranslationBlock *tb, uint32_t mtcc,
+                               size_t bytes)
 {
     if (option_split_search && tb->search_ptr) {
         return tb->search_ptr;
@@ -1141,10 +1142,6 @@ void *region_alloc_search(TranslationBlock *tb, uint32_t mtcc)
     uint64_t start = (uint64_t) qatomic_read(&region.search_gen_ptr[mtcc]);
     for (;;) {
         uint64_t expected = start;
-        size_t bytes = tb->icount * sizeof(int);
-        if (option_split_search && option_pushpop) {
-            bytes *= 2;
-        }
         uint64_t end = start + bytes;
         if (end >= (uint64_t) region.search_gen_end[mtcc]) {
             return NULL;
@@ -1156,6 +1153,15 @@ void *region_alloc_search(TranslationBlock *tb, uint32_t mtcc)
     }
     tb->search_ptr = (void *)start;
     return (void *)start;
+}
+
+void *region_alloc_search(TranslationBlock *tb, uint32_t mtcc)
+{
+    size_t bytes = (size_t)tb->icount * sizeof(int);
+    if (option_split_search && option_pushpop) {
+        bytes *= 2;
+    }
+    return region_alloc_search_size(tb, mtcc, bytes);
 }
 
 #ifdef CONFIG_LATX_TU

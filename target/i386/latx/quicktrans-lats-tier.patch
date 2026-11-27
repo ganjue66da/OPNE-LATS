@@ -1,0 +1,255 @@
+diff --git a/src/emitter/fast_translator/emit-exit.inc.c b/src/emitter/fast_translator/emit-exit.inc.c
+index 852ece3..b81aab0 100644
+--- a/src/emitter/fast_translator/emit-exit.inc.c
++++ b/src/emitter/fast_translator/emit-exit.inc.c
+@@ -217,6 +217,63 @@ static int ft_emit_tu_indirect_dispatch_exit(TranslationBlock *tb,
+                                              uint32_t **out, int target_reg,
+                                              int scratch_reg);
+
++#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_TIER_COUNTER_ABI)
++static void ft_emit_lats_tier_counter(TranslationBlock *tb, uint32_t **out)
++{
++    if (!latxs_hot_counter_enabled()) return;
++    FastBranchLabel body = { 0 };
++    FastBranchFixup disabled;
++    const int offset = offsetof(TranslationBlock, tier_exec_count);
++    _Static_assert(offsetof(TranslationBlock, tier_exec_count) <= 2047,
++                   "tier counter must fit the load/store displacement");
++    uintptr_t gate = (uintptr_t)*out - (uintptr_t)tb->tc.ptr;
++    assert(gate < UINT16_MAX);
++    tb->tier_exec_count = LATX_HOT_EXEC_LIMIT;
++    tb->tier_counter_start = gate;
++    /* Saturation patches this gate to skip the complete inline counter. */
++    FT_LA_NOP_EMIT(out);
++    /* Only a5/a6 are scratch; no guest state has changed before this prefix.
++     * Keep the common path contiguous, with only notification out of line. */
++    ft_emit_li64(out, la_a6, (uintptr_t)tb);
++    if (hamt_enabled() && hamt_mode_dmw()) {
++        FT_LA_LU52I_D_EMIT(out, la_a6, la_a6, 0x900);
++    }
++    FT_LA_LD_WU_EMIT(out, la_a5, la_a6, offset);
++    ft_emit_branch_placeholder(out, &disabled, FT_BRANCH_BEQ,
++                               la_a5, la_zero, &body);
++    FT_LA_ADDI_W_EMIT(out, la_a5, la_a5, -1);
++    FT_LA_ST_W_EMIT(out, la_a5, la_a6, offset);
++    uintptr_t mask_offset = (uintptr_t)*out - (uintptr_t)tb->tc.ptr;
++    assert(mask_offset < UINT16_MAX);
++    tb->tier_counter_offset = mask_offset;
++    FT_LA_ANDI_EMIT(out, la_a5, la_a5, latxs_hot_counter_quantum() - 1);
++    /* The final notification destination is patched before publication. */
++    FT_LA_NOP_EMIT(out);
++    ft_bind_branch_label(&body, *out);
++    ft_resolve_branch_fixup(&disabled);
++}
++
++static void ft_finish_lats_tier_counter(TranslationBlock *tb, uint32_t **out)
++{
++    if (!latxs_hot_counter_enabled()) return;
++    int mtcc = curr_mtcc(current_cpu->env_ptr);
++    ADDR target = GET_SC_TABLE_OFFSET(mtcc, cs_native_to_bt_ret_hot,
++                                      lsenv->tr_data->tcg_region_offset);
++    uintptr_t stub = (uintptr_t)*out - (uintptr_t)tb->tc.ptr;
++    assert(stub < UINT16_MAX);
++    tb->tier_counter_end = stub;
++    uint32_t *notify = (uint32_t *)((uintptr_t)tb->tc.ptr +
++                                    tb->tier_counter_offset + 4);
++    ft_patch_branch_to(notify, FT_BRANCH_BEQ, la_a5, la_zero, *out);
++    ft_emit_li64(out, la_a5, tb->pc - tb->cs_base);
++    ft_emit_store_env(out, la_a5, lsenv_offset_of_eip(lsenv),
++                      FT_LA_OPCODE_ST_D);
++    ft_emit_lats_tb_addr(out, tb);
++    ft_emit_lats_static_jump(out, target, la_a5);
++}
++
++#endif
++
+ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
+                                           uint32_t **out, int succ_id,
+                                           target_ulong target,
+@@ -224,6 +281,13 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
+ {
+     uintptr_t off;
+     ADDR cs_target = ft_context_switch_retn_target(succ_id);
++#ifdef CONFIG_SOFTMMU
++    FastBranchLabel interrupt = { 0 };
++    FastBranchFixup interrupt_fixup;
++    bool check_interrupt = option_int_opt == 2 ||
++        (option_int_opt == 3 &&
++         (succ_id || target <= tb->pc || tb->inst_ptr_offset));
++#endif
+
+     target = ft_exit_target_pc(target);
+     tb->next_pc[succ_id] = target;
+@@ -266,6 +330,21 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
+     tb->link_opt[succ_id] = 0;
+
+     ft_emit_lats_tb_addr(out, tb);
++#ifdef CONFIG_SOFTMMU
++    if (check_interrupt) {
++        const int int_offset =
++            (int)offsetof(X86CPU, neg.icount_decr.u32) -
++            (int)offsetof(X86CPU, env);
++
++        /*
++         * Keep this outside the patch slot: linking must not bypass pending
++         * timer/profiler/exclusive-work exits. a5 is not a mapped guest GPR.
++         */
++        ft_emit_load_env(out, la_a5, int_offset, FT_LA_OPCODE_LD_W);
++        ft_emit_branch_placeholder(out, &interrupt_fixup, FT_BRANCH_BLT,
++                                   la_a5, la_zero, &interrupt);
++    }
++#endif
+     while (ft_code_accl_padding((uintptr_t)tb->tc.ptr,
+                                 (*out - (uint32_t *)tb->tc.ptr), 2)) {
+         FT_LA_NOP_EMIT(out);
+@@ -281,6 +360,14 @@ static void ft_emit_lats_direct_link_exit(TranslationBlock *tb,
+         FT_LA_NOP_EMIT(out);
+         ft_emit_lats_static_jump(out, cs_target, scratch_reg);
+     }
++#ifdef CONFIG_SOFTMMU
++    if (check_interrupt) {
++        ft_bind_branch_label(&interrupt, *out);
++        ft_resolve_branch_fixup(&interrupt_fixup);
++        /* Return this executed TB and successor, preserving lazy EIP. */
++        ft_emit_lats_static_jump(out, cs_target, la_a5);
++    }
++#endif
+     if (ft_debug_jcc_enabled()) {
+         fprintf(stderr,
+                 "[FT-JCC] tb=%p exit=%d code=%p next=0x%lx static=%p "
+@@ -397,7 +484,7 @@ static int ft_emit_jcc_exit_or_self_loop(TranslationBlock *tb, uint32_t *code,
+     }
+
+     taken_branch = (*out)++;
+-    ft_emit_lats_direct_link_exit(tb, out, 0, next, la_a4);
++    ft_emit_lats_direct_link_exit(tb, out, 0, next, la_t1);
+ #ifdef CONFIG_SOFTMMU
+     if (ft_lats_native_order(tb, fields)) {
+         *taken_branch = ft_lats_order_branch(fields->direct_branch_kind, lhs, rhs,
+@@ -415,7 +502,7 @@ static int ft_emit_jcc_exit_or_self_loop(TranslationBlock *tb, uint32_t *code,
+     } else {
+         *taken_branch = FT_LA_BNE(lhs, rhs, *out - taken_branch);
+     }
+-    ft_emit_lats_direct_link_exit(tb, out, 1, target, la_a4);
++    ft_emit_lats_direct_link_exit(tb, out, 1, target, la_t1);
+     return *out - code;
+ #endif
+ }
+@@ -597,7 +684,7 @@ static void ft_emit_lats_soft_ras_pop(TranslationBlock *tb, uint32_t **out,
+     FastBranchFixup ptr_miss;
+ #ifdef CONFIG_SOFTMMU
+     FastBranchFixup interrupt_miss;
+-    bool check_interrupt = option_int_opt == 2 &&
++    bool check_interrupt = (option_int_opt == 2 || option_int_opt == 3) &&
+                            !(tb->flags & HF_CPL_MASK);
+ #endif
+     int ras_ptr = la_a0;
+@@ -734,7 +821,7 @@ static int ft_emit_lats_indirect_lookup_exit(TranslationBlock *tb,
+ #ifdef CONFIG_SOFTMMU
+     FastBranchLabel interrupt = { 0 };
+     FastBranchFixup interrupt_fixup;
+-    bool check_interrupt = option_int_opt == 2 &&
++    bool check_interrupt = (option_int_opt == 2 || option_int_opt == 3) &&
+                            (!is_ret || !(tb->flags & HF_CPL_MASK));
+
+     if (tb->flags & HF_INHIBIT_IRQ_MASK) {
+diff --git a/src/emitter/fast_translator/fast-translator.c b/src/emitter/fast_translator/fast-translator.c
+index b17586a..7750106 100644
+--- a/src/emitter/fast_translator/fast-translator.c
++++ b/src/emitter/fast_translator/fast-translator.c
+@@ -6,6 +6,11 @@
+
+ #include "quicktrans/detail/fast-translator.h"
+ #include "quicktrans/stats.h"
++#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_TIER_COUNTER_ABI)
++#include "latx/include/latx-hotness.h"
++extern bool latxs_hot_counter_enabled(void);
++extern uint32_t latxs_hot_counter_quantum(void);
++#endif
+
+ /* Newer LATS stores TU metadata separately from the hot TB header. */
+ #ifdef QUICKTRANS_LATS_SPLIT_TB_ABI
+@@ -3751,6 +3756,20 @@ static void ft_primary_update_last_info(TranslationBlock *tb,
+ #endif
+ }
+
++#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU) && \
++    defined(QUICKTRANS_LATS_SPLIT_TB_ABI)
++/* Publish only the zero/nonzero fact; native and fast flag bit assignments
++ * need not match. Shared translation scratch must never carry entry facts
++ * for a previously published TB. */
++static void ft_primary_publish_eflag_use(TranslationBlock *tb, uint8_t live_in)
++{
++    if (tcg_tb_has_private_s_data(tb)) {
++        tb->s_data->eflag_use = live_in ? FT_EFLAGS_ALL : 0;
++        tb->s_data->eflag_use_real = live_in != 0;
++    }
++}
++#endif
++
+ bool latx_fast_decode_tb_for_tu_explore(CPUArchState *env,
+                                         TranslationBlock *tb,
+                                         int max_insns,
+diff --git a/src/emitter/fast_translator/primary-translate-body.inc.c b/src/emitter/fast_translator/primary-translate-body.inc.c
+index f1d3474..1e356de 100644
+--- a/src/emitter/fast_translator/primary-translate-body.inc.c
++++ b/src/emitter/fast_translator/primary-translate-body.inc.c
+@@ -313,9 +313,15 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
+     /* The existing decode pass records candidates; no additional TB scan. */
+     rsp_merge_enabled &= (analysis_candidates & FT_ANALYZE_RSP) != 0;
+ #endif
+-    (void)ft_analyze_tb_flags(fields_buf, meta_buf, icount,
++    uint8_t entry_flags = ft_analyze_tb_flags(fields_buf, meta_buf, icount,
+                              analysis_candidates, analyze_gpr_high,
+                              analyze_gpr_high && !debug_skip && !debug_split);
++#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU) && \
++    defined(QUICKTRANS_LATS_SPLIT_TB_ABI)
++    ft_primary_publish_eflag_use(tb, entry_flags);
++#else
++    (void)entry_flags;
++#endif
+     if (stage_stats) {
+         int64_t now = ft_bench_now_ns();
+
+@@ -333,6 +339,13 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
+     }
+ #ifndef QUICKTRANS_LATU
+     ft_code_space_activate(space);
++#endif
++#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_TIER_COUNTER_ABI)
++    {
++        uint32_t *out = code + emitted;
++        ft_emit_lats_tier_counter(tb, &out);
++        emitted = out - code;
++    }
+ #endif
+     for (int i = 0; i < icount; ++i) {
+         FastTemplateFields *fields = &fields_buf[i];
+@@ -547,6 +560,13 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
+         if (meta->terminal_exit) {
+             int64_t search_start = stage_stats ? ft_bench_now_ns() : 0;
+
++#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_TIER_COUNTER_ABI)
++            {
++                uint32_t *out = code + emitted;
++                ft_finish_lats_tier_counter(tb, &out);
++                emitted = out - code;
++            }
++#endif
+ #ifndef QUICKTRANS_LATU
+             tb->ir2_num = emitted;
+ #endif
+@@ -639,6 +659,13 @@ static bool FT_SPECIALIZED_NAME(CPUArchState *env,
+             last >= 0 ? &fields_buf[last] : NULL, last);
+     }
+     ft_set_insn_end_off(tb->icount - 1, emitted << 2);
++#if defined(CONFIG_SOFTMMU) && defined(QUICKTRANS_LATS_TIER_COUNTER_ABI)
++    {
++        uint32_t *out = code + emitted;
++        ft_finish_lats_tier_counter(tb, &out);
++        emitted = out - code;
++    }
++#endif
+ #ifndef QUICKTRANS_LATU
+     tb->ir2_num = emitted;
+ #endif

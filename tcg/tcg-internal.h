@@ -48,6 +48,7 @@ void region_reset_tb(uint32_t mtcc);
 void print_buffer_size(uint32_t mtcc);
 void *region_alloc_push_pop_data(TranslationBlock *tb, uint32_t mtcc, int ir1_nr);
 void *region_alloc_search(TranslationBlock *tb, uint32_t mtcc);
+void *region_alloc_search_size(TranslationBlock *tb, uint32_t mtcc, size_t bytes);
 void region_reset_search(uint32_t mtcc);
 void tcg_region_init(size_t tb_size, int splitwx, unsigned max_cpus);
 bool tcg_region_alloc(TCGContext *s);

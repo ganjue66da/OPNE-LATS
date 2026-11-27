@@ -14,6 +14,15 @@
 #include "translate.h"
 #include "hamt-ptw.h"
 #include "latx-config.h"
+#ifdef CONFIG_LATX_QUICKTRANS
+#include "fast-translator.h"
+#include "qemu/cacheflush.h"
+#include "quicktrans/stats.h"
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "latx-hotness-sys.h"
+#include "accel/tcg/internal.h"
+#endif
 #ifdef CONFIG_SOFTMMU
 #include "latx-tiered.h"
 #include "sys-aot.h"
@@ -232,6 +241,51 @@ target_ulong get_eip_cpu_state(TranslationBlock *tb)
         return tb->pc;
     }
 }
+#ifdef CONFIG_LATX_QUICKTRANS
+static QuickTransStats *system_qt_stats;
+static bool system_qt_enabled, system_qt_strict;
+
+static void system_qt_report(void)
+{
+    if (system_qt_stats) {
+        quicktrans_stats_dump(system_qt_stats, stderr);
+        quicktrans_stats_destroy(system_qt_stats);
+        system_qt_stats = NULL;
+    }
+}
+
+static void system_qt_after_fork(void)
+{
+    quicktrans_stats_reset(system_qt_stats);
+}
+
+static void __attribute__((constructor)) system_qt_init(void)
+{
+    const char *enable = getenv("LATX_QUICKTRANS");
+    const char *strict = getenv("LATX_QUICKTRANS_STRICT");
+
+    system_qt_enabled = enable && *enable && strcmp(enable, "0");
+    system_qt_strict = strict && *strict && strcmp(strict, "0");
+    if (system_qt_enabled) {
+        system_qt_stats = quicktrans_stats_create_from_env();
+        if (system_qt_stats) {
+            pthread_atfork(NULL, NULL, system_qt_after_fork);
+            atexit(system_qt_report);
+        }
+    }
+}
+
+static bool system_qt_eligible(const TranslationBlock *tb, CPUX86State *env)
+{
+    /* Saved host code uses the native emitter's relocation ABI. Only a
+     * runtime miss may take the Quicktrans path. */
+    return system_qt_enabled && !in_aot_translate &&
+           (tb->flags & HF_CPL_MASK) == HF_CPL_MASK && can_do_hamt(env) &&
+           !(env->features[FEAT_1_ECX] & CPUID_EXT_AVX) && !option_rastoptp &&
+           !(tb_cflags(tb) & (CF_PCREL | CF_USE_ICOUNT));
+}
+#endif
+
 int target_latxs_host(CPUState *cpu, TranslationBlock *tb,
         int max_insns, void *code_highwater, int *search_size,
         void *host_pc)
@@ -259,6 +313,50 @@ int target_latxs_host(CPUState *cpu, TranslationBlock *tb,
 #endif
     latxs_tr_sys_init(tb, max_insns, code_highwater, host_pc);
     td->is_tu_mode = 0;
+
+#ifdef CONFIG_LATX_QUICKTRANS
+    if (system_qt_eligible(tb, lsenv->cpu_state)) {
+        QuickTransFailure failure;
+        QuickTransFailure *detail = system_qt_stats ? &failure : NULL;
+        int bytes = 0;
+
+        if (latx_fast_decode_translate_tb_primary_ex(lsenv->cpu_state, tb,
+                td->max_insns, &bytes, search_size, detail)) {
+            tb->quicktrans = true;
+            if (start) {
+                latxs_tier_record(LATXS_TIER_QUICKTRANS_TB, 1, tb->icount,
+                                  bytes, latxs_tier_now() - start);
+            }
+            quicktrans_stats_record(system_qt_stats,
+                                    QUICKTRANS_STATS_OUTCOME_SUCCESS, NULL);
+            flush_idcache_range((uintptr_t)tb->tc.ptr, (uintptr_t)tb->tc.ptr,
+                                bytes);
+            return bytes;
+        }
+        if (bytes == __GENCODE_ERR_BUFFER_OVERFLOW ||
+            bytes == __GENCODE_ERR_TB_TOO_LARGE ||
+            bytes == __GENCODE_ERR_AUX_DATA_OVERFLOW) {
+            return bytes;
+        }
+        if (td->deadlock_avoidance) {
+            return td->deadlock_avoidance;
+        }
+        if (system_qt_strict) {
+            quicktrans_stats_record(system_qt_stats,
+                                    QUICKTRANS_STATS_OUTCOME_FAILED, detail);
+            error_report("Quicktrans miss at guest PC 0x%" PRIx64,
+                         (uint64_t)tb->pc);
+            system_qt_report();
+            abort();
+        }
+        quicktrans_stats_record(system_qt_stats,
+                                QUICKTRANS_STATS_OUTCOME_FALLBACK, detail);
+        latxs_tr_sys_init(tb, max_insns, code_highwater, host_pc);
+        td->is_tu_mode = 0;
+        tb->icount = 0;
+        tb->size = 0;
+    }
+#endif
 
     latxs_tr_disasm(tb);
 
