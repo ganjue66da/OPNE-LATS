@@ -853,6 +853,7 @@ static bool latx_aot_retry_live_tu(const TranslationBlock *tb, uint32_t flags)
      * native cores can replace a live JIT entry.
      */
     return tb && option_aot_load && aot_tu_enabled() &&
+           !(option_tiered && option_aot_hot) &&
            (flags & HF_CPL_MASK) == HF_CPL_MASK &&
            !(tb->bool_flags & IS_AOT_TB) && aot_user_can_replace_live_tb();
 }
@@ -934,8 +935,9 @@ static const void *latx_helper_lookup_tb_hashtable_impl(void *_env,
         tb = NULL;
     }
 #if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
-    /* A miss may still load an existing AOT target. */
+    /* The main dispatcher handles bounded hot cache lookups on a miss. */
     if ((!tb || latx_aot_retry_live_tu(tb, flags)) &&
+        (!aot_hot_tu_lookup_enabled() || (flags & HF_CPL_MASK) != HF_CPL_MASK) &&
         QTAILQ_EMPTY(&cpu->breakpoints) &&
         !(env->hflags & HF_FORCE_TB_MODE) &&
         !(cflags & (CF_INVALID | CF_NO_ACTIVE | CF_SINGLE_STEP | CF_USE_ICOUNT))) {
@@ -2579,7 +2581,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
             bool retry_aot = tb == NULL;
 #ifdef CONFIG_LATX_TU
+            bool hot_aot_lookup = (flags & HF_CPL_MASK) == HF_CPL_MASK &&
+                                     aot_hot_tu_lookup_enabled();
             retry_aot |= latx_aot_retry_live_tu(tb, flags);
+            retry_aot &= !hot_aot_lookup;
 #endif
             if (retry_aot && !(flags & HF_FORCE_TB_MODE)) {
                 TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
@@ -2612,7 +2617,16 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                                         &recipe)) {
                         tb = tu_gen_code_hot(cpu, pc, cs_base, flags, cflags,
                                              &recipe);
-
+                    } else if (hot_aot_lookup && latxs_hot_aot_begin(cpu)) {
+                        TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
+                                                   flags, cflags, lsenv);
+                        if (loaded && loaded->pc == pc &&
+                            loaded->cs_base == cs_base && loaded->flags == flags &&
+                            tb_cflags(loaded) == cflags) {
+                            tb = loaded;
+                        }
+                        latxs_hot_aot_lookup_done(cpu,
+                            tb && (tb->bool_flags & IS_AOT_TB), false);
                     }
                 }
 #endif

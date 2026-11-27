@@ -1599,7 +1599,8 @@ re_insert:
     return tb;
 }
 
-TranslationBlock *aot_tb_link_page(TranslationBlock *tb, bool keep_hras_private)
+TranslationBlock *aot_tb_link_page(TranslationBlock *tb,
+                                           bool keep_local)
 {
     void *existing_tb = NULL;
     uint32_t h;
@@ -1624,9 +1625,9 @@ TranslationBlock *aot_tb_link_page(TranslationBlock *tb, bool keep_hras_private)
 
     /* remove TB from the page(s) if we couldn't insert it */
     if (unlikely(existing_tb)) {
-        if (keep_hras_private) {
-            /* The proved paired ordinary TU owns this local continuation.
-             * Keep its page/edge registration and the old canonical key. */
+        if (keep_local) {
+            /* This TU's internal edges still reach this member. Keep its
+             * page registration and leave the old canonical key intact. */
             g_assert(tb_is_tu(tb));
             qatomic_set(&tb->s_data->tu_tb_mode, TU_TB_MODE_PRIVATE);
             return existing_tb;

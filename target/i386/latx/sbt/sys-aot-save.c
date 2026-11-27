@@ -33,6 +33,7 @@
 #include "qemu/typedefs.h"
 #include "latx-ras.h"
 #include "latx-tu.h"
+#include "latx-hot-code.h"
 #include "file_ctx.h"
 #include "include/tcg/tcg.h"
 #include "tcg/tcg-internal.h"
@@ -60,6 +61,9 @@ typedef struct AOTSaveContext {
     uint64_t output_tb_count;
     int work_busy;
     int all_tb_num;
+    int hot_tb_num, cold_tb_num;
+    bool cover_user;
+    unsigned user_eligible, user_hot, user_measured, user_quicktrans;
     int jit_core_tb_num;
     int jit_user_tb_num;
     int tb_num;
@@ -156,6 +160,10 @@ static void aot_save_fatal(void)
 static void aot_save_context_reset_tb(AOTSaveContext *ctx)
 {
     ctx->all_tb_num = 0;
+    ctx->hot_tb_num = ctx->cold_tb_num = 0;
+    ctx->cover_user = false;
+    ctx->user_eligible = ctx->user_hot = ctx->user_measured =
+        ctx->user_quicktrans = 0;
     ctx->jit_core_tb_num = 0;
     ctx->jit_user_tb_num = 0;
     ctx->tb_num = 0;
@@ -212,10 +220,21 @@ __thread CPUState *offline_cpu;
 static CPUState *global_offline_cpu;
 static ENV *global_lsenv;
 static TUControl *global_tu_data;
+static bool aot_save_exact_hot_tu(const TranslationBlock *tb)
+{
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    return option_tiered && option_aot_hot && aot_cross_page_tu_enabled() &&
+           (tb->flags & HF_CPL_MASK) == HF_CPL_MASK && tb_is_tu(tb) &&
+           !tb->quicktrans && qatomic_read(&tb->tier_hot);
+#else
+    return false;
+#endif
+}
+
 static int tb_cmp(const void *a, const void *b)
 {
-    TranslationBlock *pa = *(TranslationBlock **)a;
-    TranslationBlock *pb = *(TranslationBlock **)b;
+    const TranslationBlock *pa = *(TranslationBlock * const *)a;
+    const TranslationBlock *pb = *(TranslationBlock * const *)b;
     if ((pa->flags & HF_CPL_MASK) > (pb->flags & HF_CPL_MASK)) {
         return 1;
     } else if ((pa->flags & HF_CPL_MASK) < (pb->flags & HF_CPL_MASK)) {
@@ -247,16 +266,23 @@ static int tb_cmp(const void *a, const void *b)
     }
     uint32_t a_cflags = pa->cflags;
     uint32_t b_cflags = pb->cflags;
-    return a_cflags > b_cflags ? 1 : (a_cflags < b_cflags ? -1 : 0);
+    if (a_cflags != b_cflags) {
+        return a_cflags < b_cflags ? -1 : 1;
+    }
+    tb_page_addr_t page1_a = tb_page_addr1(pa), page1_b = tb_page_addr1(pb);
+    if (page1_a != page1_b) {
+        return page1_a < page1_b ? -1 : 1;
+    }
+    return (pa->hva > pb->hva) - (pa->hva < pb->hva);
 }
 
-static inline bool not_save(TranslationBlock *tb)
+static inline bool not_save_base(const TranslationBlock *tb)
 {
 #ifdef CONFIG_SOFTMMU
     tb_page_addr_t page_addr = tb_page_addr0(tb);
+    tb_page_addr_t page1 = tb_page_addr1(tb);
 
     if (page_addr == -1
-            || tb_page_addr1(tb) != -1
             || (hamt_enabled() && !(tb->bool_flags & CAN_DO_HAMT))
             || (tb->bool_flags & IS_AOT_TB)
             || (tb->cflags & CF_INVALID)) {
@@ -266,15 +292,135 @@ static inline bool not_save(TranslationBlock *tb)
     if (!aot_host_pc_in_main_ram(qemu_ram_addr_to_host(page_addr))) {
         return true;
     }
+    if (page1 != (tb_page_addr_t)-1) {
+        return (!aot_save_exact_hot_tu(tb) &&
+                !(aot_hot_region_save_enabled() && !tb_is_tu(tb) &&
+                  (tb->flags & HF_CPL_MASK) == HF_CPL_MASK && cp_tu_cptb())) ||
+               (tb_cflags(tb) & CF_NO_ACTIVE) ||
+               !latx_hot_code_mapping(tb->pc, tb->size, page_addr, page1,
+                                     page_addr, page1) ||
+               !aot_host_pc_in_main_ram(qemu_ram_addr_to_host(page1));
+    }
 #endif
     return false;
+}
+
+static bool aot_coverage_candidate(const TranslationBlock *tb)
+{
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    /* Ordinary user TBs contribute training boundaries. A spanning block
+     * passed the two-page snapshot checks in not_save_base. */
+    return (tb->flags & HF_CPL_MASK) == HF_CPL_MASK &&
+           !(tb->flags & HF_FORCE_TB_MODE) &&
+           !(tb_cflags(tb) & (CF_INVALID | CF_NO_ACTIVE | CF_PCREL |
+               CF_SINGLE_STEP | CF_USE_ICOUNT | CF_NOIRQ | CF_LAST_IO |
+               CF_MEMI_ONLY | CF_NO_GOTO_TB | CF_NO_GOTO_PTR)) &&
+           !(tb->misc_flags & MF_END_SYSCALL) &&
+           !tb_is_tu(tb) && tcg_tb_has_private_s_data(tb) &&
+           !tb_is_lookup_private(tb) &&
+           tb->pc && tb->cs_base <= UINT32_MAX && tb->icount && tb->size;
+#else
+    return false;
+#endif
+}
+
+static bool aot_save_candidate(const AOTSaveContext *ctx,
+                               const TranslationBlock *tb)
+{
+    if (not_save_base(tb)) {
+        return false;
+    }
+    if (!tb->quicktrans && (!option_aot_hot || qatomic_read(&tb->tier_hot))) {
+        return true;
+    }
+    if (!ctx->cover_user) {
+        return false;
+    }
+    /* The kernel already uses the native optimizing TB backend. Keep its
+     * cache in the existing core index; user code uses TU entries only. */
+    if (!(tb->flags & HF_CPL_MASK)) {
+        return !tb->quicktrans && !tb_is_tu(tb);
+    }
+    /* Quicktrans is only a source of guest boundaries and heat. Its host
+     * code has no native relocation/recovery payload and is never copied. */
+    return aot_coverage_candidate(tb);
+}
+
+static uint64_t aot_coverage_heat(const TranslationBlock *tb)
+{
+#ifdef CONFIG_SOFTMMU
+    uint32_t count = qatomic_read(&tb->tier_exec_count);
+
+    if (tb->quicktrans) {
+        return tb->tier_counter_offset == TB_JMP_OFFSET_INVALID ? 0 :
+               LATX_HOT_EXEC_LIMIT - MIN(LATX_HOT_EXEC_LIMIT, count);
+    }
+    /* Native samples are a ranking hint, not an execution count. */
+    return (uint64_t)count * LATX_HOT_COUNTER_QUANTUM;
+#else
+    return 0;
+#endif
+}
+
+static int aot_coverage_cmp(const void *ap, const void *bp)
+{
+    const TranslationBlock *a = *(TranslationBlock * const *)ap;
+    const TranslationBlock *b = *(TranslationBlock * const *)bp;
+    bool hot_a = qatomic_read(&a->tier_hot);
+    bool hot_b = qatomic_read(&b->tier_hot);
+
+    if (hot_a != hot_b) {
+        return hot_a ? -1 : 1;
+    }
+    /* Existing hot TUs have priority. For ordinary TBs prefer measured
+     * entries, then use guest instruction count as a translation-cost hint. */
+    if (!hot_a) {
+        uint64_t heat_a = aot_coverage_heat(a);
+        uint64_t heat_b = aot_coverage_heat(b);
+
+        if (heat_a != heat_b) {
+            return heat_a > heat_b ? -1 : 1;
+        }
+        if (a->icount != b->icount) {
+            return a->icount > b->icount ? -1 : 1;
+        }
+    }
+    return tb_cmp(ap, bp);
+}
+
+static void aot_select_user_coverage(AOTSaveContext *ctx)
+{
+    TranslationBlock **user = ctx->user_tb_vector;
+    unsigned eligible = ctx->user_tb_num;
+    unsigned hot = 0;
+
+    ctx->user_eligible = eligible;
+    if (!eligible) {
+        return;
+    }
+    for (unsigned i = 0; i < eligible; i++) {
+        hot += qatomic_read(&user[i]->tier_hot);
+    }
+    unsigned target = DIV_ROUND_UP((uint64_t)eligible * option_aot_coverage, 100);
+    unsigned selected = MAX(target, hot);
+
+    if (selected != eligible || hot) {
+        qsort(user, eligible, sizeof(*user), aot_coverage_cmp);
+    }
+    ctx->user_hot = hot;
+    for (unsigned i = hot; i < selected; i++) {
+        ctx->user_measured += aot_coverage_heat(user[i]) != 0;
+        ctx->user_quicktrans += user[i]->quicktrans;
+    }
+    ctx->user_tb_num = selected;
+    ctx->tb_num = ctx->core_tb_num + selected;
 }
 
 static void do_tb_record(void *p, uint32_t hash, void *userp)
 {
     AOTSaveContext *ctx = userp;
     TranslationBlock *tb = (TranslationBlock *)p;
-    if (not_save(tb)) {
+    if (!aot_save_candidate(ctx, tb)) {
         return;
     }
     assert(ctx->record_index < ctx->tb_num);
@@ -299,9 +445,14 @@ static void do_tb_count(void *p, uint32_t hash, void *userp)
             ctx->jit_core_tb_num++;
         }
     }
-    if (!not_save(tb)) {
-        ctx->tb_num++;
+    if (!tb->quicktrans && !not_save_base(tb)) {
+        if (qatomic_read(&tb->tier_hot)) {
+            ctx->hot_tb_num++;
+        } else {
+            ctx->cold_tb_num++;
+        }
     }
+    ctx->tb_num += aot_save_candidate(ctx, tb);
     ctx->all_tb_num++;
 }
 
@@ -352,6 +503,7 @@ static bool get_tb(AOTSaveContext *ctx, int mtcc_id, bool nonblocking)
     size_t skipped_buckets = 0;
 
     aot_save_context_reset_tb(ctx);
+    ctx->cover_user = aot_hot_region_save_enabled();
     if (!tb_ctx.htable->map) {
         return true;
     }
@@ -385,40 +537,45 @@ static bool get_tb(AOTSaveContext *ctx, int mtcc_id, bool nonblocking)
         aot_qht_iter(&tb_ctx.htable[mtcc_id], do_tb_record, ctx,
                      nonblocking);
     }
-    if (ctx->tb_num == 0) {
-        aot_save_context_free_tb(ctx);
-        return true;
+    if (ctx->record_index) {
+        qsort(ctx->tb_vector, ctx->record_index, sizeof(*ctx->tb_vector), tb_cmp);
     }
 
-    qsort(ctx->tb_vector, ctx->tb_num, sizeof(TranslationBlock *), tb_cmp);
+    int unique = 0;
+    for (int i = 0; i < ctx->record_index; i++) {
+        TranslationBlock **current = &ctx->tb_vector[i];
+        TranslationBlock *tb = *current;
+        TranslationBlock **prev = unique ? &ctx->tb_vector[unique - 1] : NULL;
 
-    TranslationBlock *pre_tb = ctx->tb_vector[0];
-    int last_id = 1;
-    for (int i = 1; i < ctx->tb_num; i++) {
-        TranslationBlock *tb = ctx->tb_vector[i];
-        if (
-                tb->hva == pre_tb->hva
-                && ((tb->pc & ~TARGET_PAGE_MASK) == (pre_tb->pc & ~TARGET_PAGE_MASK))
-                && (tb->cs_base == pre_tb->cs_base)
-                && (tb->flags == pre_tb->flags)
-                && (tb->cflags == pre_tb->cflags)) {
-            qatomic_or(&pre_tb->misc_flags,
-                       qatomic_read(&tb->misc_flags) & MF_OBSERVED_CALL_ENTRY);
+        /* Deduplicate complete hot TUs when writing them, not their
+         * individual TBs: different owners can share a RAM page and offset. */
+        bool hot_owner = aot_save_exact_hot_tu(tb);
+        bool prev_hot_owner = prev && aot_save_exact_hot_tu(*prev);
+        if (prev && tb_cmp(prev, current) == 0 &&
+                !(hot_owner && prev_hot_owner)) {
+            uint32_t call = (qatomic_read(&(*prev)->misc_flags) |
+                             qatomic_read(&tb->misc_flags)) & MF_OBSERVED_CALL_ENTRY;
+
+            if (hot_owner || (!prev_hot_owner && ctx->cover_user &&
+                (tb->flags & HF_CPL_MASK) && aot_coverage_cmp(current, prev) < 0)) {
+                *prev = tb;
+            }
+            qatomic_or(&(*prev)->misc_flags, call);
             continue;
         }
-        ctx->tb_vector[last_id++] = tb;
-        if (!(tb->flags & HF_CPL_MASK)) {
-            ctx->core_tb_num = last_id;
-            if ((pre_tb->flags & HF_CPL_MASK)) {
-                fprintf(stderr, "sort error in get_tb()\n");
-            }
-        }
-        pre_tb = tb;
+        ctx->tb_vector[unique++] = tb;
+        ctx->core_tb_num += !(tb->flags & HF_CPL_MASK);
     }
-    ctx->tb_num = last_id;
-    ctx->user_tb_num = ctx->tb_num - ctx->core_tb_num;
+    ctx->tb_num = unique;
+    ctx->user_tb_num = unique - ctx->core_tb_num;
     ctx->core_tb_vector = ctx->tb_vector;
-    ctx->user_tb_vector = ctx->tb_vector + ctx->core_tb_num;
+    ctx->user_tb_vector = unique ? ctx->tb_vector + ctx->core_tb_num : NULL;
+    if (ctx->cover_user) {
+        aot_select_user_coverage(ctx);
+    }
+    fprintf(stderr, "[LATS-AOT-FILTER] mode=%s hot=%d cold=%d selected=%d\n",
+            option_aot_hot ? "hot" : "all", ctx->hot_tb_num,
+            ctx->cold_tb_num, ctx->tb_num);
 
     aot_verbose_log("[AOT][Save] Selected: %d TBs (Core: %d, User: %d)\n",
             ctx->tb_num, ctx->core_tb_num, ctx->user_tb_num);
@@ -432,7 +589,7 @@ static bool get_tb(AOTSaveContext *ctx, int mtcc_id, bool nonblocking)
 
 static bool aot_save_context_has_min_tb(AOTSaveContext *ctx, int min_tb_count)
 {
-    if (ctx->tb_num >= min_tb_count) {
+    if (ctx->tb_num >= (option_aot_hot ? 1 : min_tb_count)) {
         return true;
     }
 
@@ -444,8 +601,9 @@ static bool aot_save_context_has_min_tb(AOTSaveContext *ctx, int min_tb_count)
 static bool aot_save_context_select_flush_outputs(AOTSaveContext *ctx,
         bool *has_core, bool *has_user)
 {
-    *has_core = (ctx->core_tb_num >= AOT_FLUSH_SAVE_MIN_TB);
-    *has_user = (ctx->user_tb_num >= AOT_FLUSH_SAVE_MIN_TB);
+    int minimum = option_aot_hot ? 1 : AOT_FLUSH_SAVE_MIN_TB;
+    *has_core = (ctx->core_tb_num >= minimum);
+    *has_user = (ctx->user_tb_num >= minimum);
     return *has_core || *has_user;
 }
 
@@ -975,11 +1133,11 @@ static bool save_one_tu(TranslationBlock **tb_vector, int tb_count,
                         uint64_t *tu_id)
 {
     aot_tu_page pages[AOT_TU_MAX_PAGES];
-
+    uint32_t tier_info = latxs_aot_tu_tier_info(tb_vector, tb_count);
     return aot_encode_tu_pages(mappings, mapping_count,
             tb_vector[0]->pc & TARGET_PAGE_MASK, pages) &&
         aot_encode_tu(out_tb_file, tb_vector, tb_count, pages, mapping_count,
-                       record_size, tu_id);
+                       tier_info, record_size, tu_id);
 }
 
 static void aot_cross_page_reset_translation(AOTCrossPageSpool *spool)
@@ -1200,8 +1358,8 @@ static bool deal_tu_page(AOTSaveContext *ctx,
 
     bool page_ok = false;
     TranslationBlock **translated_tb_vector = retranslate_by_tu(offline_cpu,
-            curr_tb_vector[0]->pc & TARGET_PAGE_MASK, page.guest_code_ptr,
-            curr_tb_vector, &tb_count);
+                          curr_tb_vector[0]->pc & TARGET_PAGE_MASK,
+                          page.guest_code_ptr, curr_tb_vector, &tb_count);
     if (!translated_tb_vector) {
         fprintf(stderr, "[AOT] Save: TU retranslation failed\n");
         goto out;
@@ -1299,10 +1457,12 @@ static bool save_tu_cross_page(AOTSaveContext *ctx,
         goto out;
     }
 
-    /* No later consumer requires the collected vector's original order. */
-    if (!retranslate_by_tu_cross_page(offline_cpu, curr_tb_vector,
-                                      curr_tb_num,
-                                      aot_spool_cross_page_tu, &spool)) {
+    /* The selected prefix supplies entry points. The rest may participate
+     * as validated successors, even when coverage requested no cold seeds. */
+    int template_count = ctx->cover_user ? ctx->user_eligible : curr_tb_num;
+    if (!retranslate_by_tu_owner_cross_page(offline_cpu, curr_tb_vector,
+                                           template_count, curr_tb_num,
+                                           aot_spool_cross_page_tu, &spool)) {
         fprintf(stderr, "[AOT] Save: cross-page TU retranslation failed\n");
         goto out;
     }
@@ -1511,6 +1671,22 @@ static void generate_aot_file(AOTSaveContext *ctx,
 
     if (!aot_file_writer_commit(&writer)) {
         goto fail;
+    }
+    struct stat saved_stat;
+    if ((aot_mode & AOT_USER) && ctx->cover_user) {
+        fprintf(stderr, "[LATS-AOT-COVERAGE] pid=%d target=%u eligible=%u "
+                "hot=%u selected=%d measured=%u fallback=%u quicktrans=%u "
+                "written=%" PRIu64 "\n", getpid(), option_aot_coverage,
+                ctx->user_eligible, ctx->user_hot, ctx->user_tb_num,
+                ctx->user_measured,
+                ctx->user_tb_num - ctx->user_hot - ctx->user_measured,
+                ctx->user_quicktrans, output_tbs);
+    }
+    if (stat(writer.final_name, &saved_stat) == 0) {
+        fprintf(stderr, "[LATS-AOT-OUTPUT] mode=%s backend=native pages=%u "
+                "tbs=%" PRIu64 " bytes=%" PRIu64 "\n",
+                option_aot_hot ? "hot" : "all", output_pages, output_tbs,
+                (uint64_t)saved_stat.st_size);
     }
     aot_verbose_log("[AOT][Save pid=%d] Committed: %s, "
             "pages=%u, TBs=%" PRIu64 "\n",
@@ -1729,17 +1905,6 @@ static void aot_remove_tree(const char *dir_path)
     rmdir(dir_path);
 }
 
-static bool aot_llvm_enabled(void)
-{
-    const char *env = getenv("LATS_LLVM_AOT");
-    if (env) {
-        return env[0] != '\0' && strcmp(env, "0") != 0 &&
-               g_ascii_strcasecmp(env, "off") != 0 &&
-               g_ascii_strcasecmp(env, "false") != 0;
-    }
-    return option_llvm_aot != 0;
-}
-
 static gchar *aot_resolve_llvm_compiler(void)
 {
     const char *override = getenv("LATS_LLVM_AOT_COMPILER");
@@ -1809,7 +1974,7 @@ void latx_helper_observe_indirect_jmp(void *env_ptr, void *source_ptr,
 #ifdef CONFIG_SOFTMMU
     CPUArchState *env = env_ptr;
     TranslationBlock *tb = source_ptr;
-    if (!env || !tb || !option_aot_save) {
+    if (!env || !tb || !option_aot_save || !option_aot_ijmp) {
         return;
     }
     tb_page_addr_t src_page_addr = tb_page_addr0(tb);
@@ -1979,7 +2144,7 @@ static void aot_optimize_saved_user_aot(CPUState *cpu)
 #ifndef CONFIG_SOFTMMU
     (void)cpu;
 #else
-    if (!cpu || !aot_llvm_enabled()) {
+    if (!cpu || !aot_llvm_codegen_enabled()) {
         return;
     }
     g_autofree gchar *user_aot = g_strdup_printf("%ssys-aot-user", aot_file_path);

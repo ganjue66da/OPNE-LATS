@@ -502,6 +502,10 @@ static MergeTU *merge_covering_tu(const MergeGroup *group)
         if (tu == candidate) {
             continue;
         }
+        if ((tu->head->tier_info & AOT_TU_TIER_MASK) == AOT_TU_TIER_HOT &&
+            (candidate->head->tier_info & AOT_TU_TIER_MASK) != AOT_TU_TIER_HOT) {
+            return NULL;
+        }
         for (uint32_t j = 0; j < tu->head->tb_count; j++) {
             const aot_block *block = &tu->blocks[j];
             bool found = false;
@@ -709,7 +713,7 @@ static AOTCrossPageTUResult merge_spool_tu(TranslationBlock **tbs,
     out->offset = ftello(tr->plan->spool);
     if (out->offset < 0 ||
         !aot_encode_tu(tr->plan->spool, tbs, count, deps, out->page_count,
-                        &size, &out->id)) {
+                        latxs_aot_tu_tier_info(tbs, count), &size, &out->id)) {
         goto done;
     }
     if (ftello(tr->plan->spool) - out->offset != size) {
@@ -774,9 +778,19 @@ bool merge_translate_group(MergePlan *plan, MergeGroup *group)
             tb->size = b->size;
             tb->icount = b->icount;
             tb->misc_flags = b->misc_flags & MF_OBSERVED_CALL_ENTRY;
+#ifdef CONFIG_SOFTMMU
+            uint32_t tier = tu->head->tier_info & AOT_TU_TIER_MASK;
+            tb->tier_hot = tier == AOT_TU_TIER_HOT;
+            tb->tier_aot_cold = tier == AOT_TU_TIER_COLD;
+#endif
             old = g_hash_table_lookup(tr.requested, tb);
             if (old) {
                 old->misc_flags |= tb->misc_flags;
+#ifdef CONFIG_SOFTMMU
+                old->tier_hot |= tb->tier_hot;
+                old->tier_aot_cold = !old->tier_hot &&
+                    (old->tier_aot_cold || tb->tier_aot_cold);
+#endif
                 /* Same bytes and entry, but an earlier TU may have split it. */
                 if (tb->size > old->size) {
                     old->size = tb->size;

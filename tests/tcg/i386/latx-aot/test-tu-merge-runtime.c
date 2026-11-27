@@ -187,12 +187,12 @@ static void *read_output(FILE *file, uint64_t *size)
 
 /* Produce actual independent AOT inputs using the file-backed translator. */
 static void *make_input_bounded(int first, int count, uint64_t bias,
-                                int max_insns, uint64_t *size)
+                                int max_insns, uint32_t tier, uint64_t *size)
 {
     MergePlan p = new_plan();
     MergeGroup *group = g_new0(MergeGroup, 1);
     MergeTU *tu = g_new0(MergeTU, 1);
-    aot_tu_head head = { .tb_count = count };
+    aot_tu_head head = { .tb_count = count, .tier_info = tier };
     aot_block *blocks = g_new0(aot_block, count);
     FILE *out = tmpfile();
     int pages, tbs;
@@ -238,13 +238,13 @@ static void *make_input_bounded(int first, int count, uint64_t bias,
 
 static void *make_input(int first, int count, uint64_t bias, uint64_t *size)
 {
-    return make_input_bounded(first, count, bias, 2, size);
+    return make_input_bounded(first, count, bias, 2, 0, size);
 }
 
 static void check_different_tb_lengths(void)
 {
     uint64_t short_size, long_size, size;
-    void *short_tu = make_input_bounded(0, 1, 0, 1, &short_size);
+    void *short_tu = make_input_bounded(0, 1, 0, 1, 0, &short_size);
     void *long_tu = make_input(0, 1, 0, &long_size);
     FILE *out = tmpfile();
     int pages, tbs;
@@ -641,10 +641,14 @@ static void check_load_and_execute(CPUState *cpu, int mode)
     uint32_t flags = HF_CS32_MASK | HF_SS32_MASK | HF_PE_MASK | HF_CPL_MASK;
     uint64_t as, bs;
 
+    uint32_t tier = mode == 0 ? AOT_TU_TIER_HOT :
+                    mode == 1 ? AOT_TU_TIER_COLD : 0;
+
     in_aot_translate = 1;
     aot_tu_merge_cpu = cpu;
-    void *a = make_input(0, 3, 0, &as);
-    void *b = make_input(2, 3, 0x100000, &bs);
+    void *a = make_input_bounded(0, 3, 0, 2, tier, &as);
+    void *b = make_input_bounded(2, 3, 0x100000, 2,
+                                tier ? AOT_TU_TIER_COLD : 0, &bs);
     char *add_name = g_strdup_printf("%ssys-aot-user-add1", aot_file_path);
 
     write_cache("sys-aot-user", a, as);
@@ -675,11 +679,28 @@ static void check_load_and_execute(CPUState *cpu, int mode)
     user_aot_file = load_aot_file("sys-aot-user", AOT_USER);
     assert(user_aot_file);
     rcu_read_lock();
+    vaddr entry = guest_base + 3 * TARGET_PAGE_SIZE;
+    if (mode == 0) {
+        /* Keep the entry bytes intact. Changes on its own page, the anchor,
+         * or a third dependency must independently reject the cached TU. */
+        const int pages[] = { 3, 0, 2 };
+
+        for (unsigned i = 0; i < G_N_ELEMENTS(pages); i++) {
+            vaddr addr = guest_base + pages[i] * TARGET_PAGE_SIZE + 128;
+            uint8_t changed = guest_pages[pages[i]][128] ^ 1;
+
+            cpu_physical_memory_write(addr, &changed, 1);
+            assert(!load_aot(cpu, entry, 0, flags, 0, lsenv));
+            cpu_physical_memory_write(addr, &guest_pages[pages[i]][128], 1);
+        }
+        fprintf(stderr, "PASS: entry, anchor and third dependency mutations rejected\n");
+    }
     /* Load through a non-anchor member, then execute every member entry. */
-    TranslationBlock *loaded = load_aot(cpu, guest_base + 3 * TARGET_PAGE_SIZE,
-                                        0, flags, 0, lsenv);
+    TranslationBlock *loaded = load_aot(cpu, entry, 0, flags, 0, lsenv);
 
     assert(loaded && (loaded->bool_flags & IS_AOT_TB));
+    assert(loaded->tier_hot == (tier == AOT_TU_TIER_HOT));
+    assert(loaded->tier_aot_cold == (tier == AOT_TU_TIER_COLD));
     for (int i = 0; i < 5; i++) {
         uint64_t pc = guest_base + i * TARGET_PAGE_SIZE + entry_offsets[i];
         TranslationBlock *tb = tb_htable_lookup(cpu, pc, 0, flags, 0);

@@ -19,14 +19,17 @@ MERGED_MAGIC = 0x77777777
 TB_MAGIC = 0xFEFEFEFE
 TU_REF_MAGIC = 0xFDFDFDFD
 PAGE_PREFIX_SIZE = 16 + 4096
-AOT_TU_MAX_PAGES = 8
-AOT_TAIL_SIZE = 2056  # format35: includes HELPER_INVPCID and RAS repair helper
+AOT_TU_MAX_PAGES = 16
+AOT_TAIL_SIZE = 2056
 AOT_REL_SIZE = 32
 SPLIT_SEARCH_BIT = 37
 PUSHPOP_BIT = 47
 TU_HEAD = struct.Struct("<IIIIQQII")
 TU_REF = struct.Struct("<IIQqII")
 AOT_BLOCK_SIZE = 176
+AOT_TU_TIER_HOT = 1
+AOT_TU_TIER_COLD = 2
+AOT_TU_TIER_MASK = 3
 MASK64 = (1 << 64) - 1
 XXH_PRIME64_1 = 0x9E3779B185EBCA87
 XXH_PRIME64_2 = 0xC2B2AE3D27D4EB4F
@@ -123,11 +126,15 @@ def parse_cache_bytes(
             if record_magic != TB_MAGIC or record + TU_HEAD.size > page_end:
                 raise ValueError(f"invalid TU payload at {record:#x}")
             (tb_magic, tu_size, tu_tbs, rel_count, first_pc, tu_id,
-             tu_pages, reserved) = TU_HEAD.unpack_from(data, record)
+             tu_pages, tier_info) = TU_HEAD.unpack_from(data, record)
             if (tb_magic != TB_MAGIC or not tu_id or not tu_tbs or
-                    not 1 <= tu_pages <= AOT_TU_MAX_PAGES or reserved or
+                    not 1 <= tu_pages <= AOT_TU_MAX_PAGES or
                     record + tu_size > page_end):
                 raise ValueError(f"invalid TU header at {record:#x}")
+            hot_tail = tier_info & ~AOT_TU_TIER_MASK
+            if tier_info and (not hot_tail or (tier_info & AOT_TU_TIER_MASK)
+                              not in (AOT_TU_TIER_HOT, AOT_TU_TIER_COLD)):
+                raise ValueError(f"invalid TU tier at {record:#x}")
 
             pages = record + TU_HEAD.size
             if pages + tu_pages * 16 > record + tu_size:
@@ -153,6 +160,10 @@ def parse_cache_bytes(
             code_size = struct.unpack_from("<i", data, blocks + 136)[0]
             if code_size < 0:
                 raise ValueError(f"negative TU code size at {record:#x}")
+            last_start = struct.unpack_from(
+                "<Q", data, blocks + (tu_tbs - 1) * AOT_BLOCK_SIZE + 64)[0]
+            if hot_tail and not last_start <= hot_tail <= code_size:
+                raise ValueError(f"invalid hot TU tail at {record:#x}")
             expected_size = (TU_HEAD.size + tu_pages * 16 +
                              tu_tbs * AOT_BLOCK_SIZE + code_size +
                              rel_count * AOT_REL_SIZE)

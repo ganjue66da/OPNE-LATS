@@ -2429,7 +2429,8 @@ static void latxs_tr_emit_aot_ijmp_observe(const ExitTBContext *ctx,
                                            IR1_INST *branch)
 {
 #ifdef CONFIG_SOFTMMU
-    if (option_aot_save && !in_aot_translate && aot_tu_enabled() &&
+    if (option_aot_save && option_aot_ijmp && !in_aot_translate &&
+        aot_tu_enabled() &&
         ctx->branch_opcode == X86_INS_JMP && ir1_is_indirect_jmp(branch) &&
         latxs_ir1_data_size(branch) != 16 &&
         (ctx->curr_tb->flags & HF_CS64_MASK) && !ctx->curr_tb->cs_base &&

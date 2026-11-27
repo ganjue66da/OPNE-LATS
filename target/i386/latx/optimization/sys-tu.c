@@ -1679,7 +1679,8 @@ static bool tu_hras_local_branches_fit(uint32_t ir2_num)
 {
     /* Any two words in this TU then fit a signed 26-bit B displacement,
      * including region-tree builds without the TBMini member-size bound. */
-    return !option_tu_hras || ir2_num <= (UINT32_C(1) << 25);
+    return !(option_tu_hras || option_tiered) ||
+        ir2_num <= (UINT32_C(1) << 25);
 }
 
 #if !defined(CONFIG_TCG_REGION_TREE_ENABLE)
@@ -1799,7 +1800,8 @@ static bool tu_indirect_call_inline_exit_eligible(uint32_t tb_num_in_tu,
 static bool tu_direct_jump_cold_exit_eligible(TranslationBlock *tb,
                                               int succ_id)
 {
-    if (in_aot_translate || option_aot_save ||
+    if ((in_aot_translate && !latxs_tu_full_tier(tb)) ||
+        (option_aot_save && !latxs_tu_full_tier(tb)) ||
         (tb_cflags(tb) & CF_NO_GOTO_TB)) {
         return false;
     }
@@ -1812,7 +1814,7 @@ static bool tu_direct_jump_cold_exit_eligible(TranslationBlock *tb,
 
 static bool tu_indirect_jump_inline_exit_eligible(TranslationBlock *tb)
 {
-    return !in_aot_translate && !option_aot_save &&
+    return ((!in_aot_translate && !option_aot_save) || latxs_tu_full_tier(tb)) &&
         latxs_check_interrupt_at_block_end() &&
         tb->s_data->last_ir1_type == IR1_TYPE_JUMPIN &&
         !(tb_cflags(tb) & (CF_NO_GOTO_TB | CF_NO_GOTO_PTR));
@@ -1909,6 +1911,9 @@ static void tu_reset_private_ras(uint32_t count, TranslationBlock **tb_list)
 int translate_tu(CPUState *cpu, uint32 tb_num_in_tu,
                  TranslationBlock **tb_list)
 {
+#ifdef CONFIG_SOFTMMU
+    tu_data->aot_hot_tail_offset = 0;
+#endif
     TRANSLATION_DATA *td = lsenv->tr_data;
 
     td->hras_long_checks = false;
@@ -3162,6 +3167,7 @@ static void fix_jmp_insn_offset(int *label_pos, int split_ir2_num)
     if (tb) {
         int label_id_0 = tb->jmp_reset_offset[0];
         if (label_id_0 != TB_JMP_OFFSET_INVALID) {
+            g_assert(label_pos[label_id_0] >= 0);
             int offset = (label_pos[label_id_0] - split_ir2_num) * 4;
             unsigned call_bytes = (tb->bool_flags & IS_HRAS_CALL) ?
                 tb->jmp_insn_offset[0] : 8;
@@ -3170,7 +3176,8 @@ static void fix_jmp_insn_offset(int *label_pos, int split_ir2_num)
 
             /* A cold trampoline may exceed the 16-bit link-slot format.
              * Keep dispatching through its original fallback in that case. */
-            if (option_tu_hras && (offset < 0 || offset > 65524)) {
+            if ((option_tu_hras || latxs_tu_full_tier(tb)) &&
+                (offset < 0 || offset > 65524)) {
                 tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
                 tb->jmp_insn_offset[0] = TB_JMP_OFFSET_INVALID;
                 tb->link_opt[0] = 0;
@@ -3181,9 +3188,16 @@ static void fix_jmp_insn_offset(int *label_pos, int split_ir2_num)
         }
         int label_id_1 = tb->jmp_reset_offset[1];
         if (label_id_1 != TB_JMP_OFFSET_INVALID) {
-            tb->jmp_reset_offset[1] =
-                ((label_pos[label_id_1] - split_ir2_num) << 2) + 8;
-            tb->jmp_insn_offset[1] = ((label_pos[label_id_1] - split_ir2_num) << 2);
+            g_assert(label_pos[label_id_1] >= 0);
+            int offset = (label_pos[label_id_1] - split_ir2_num) * 4;
+            if (latxs_tu_full_tier(tb) && (offset < 0 || offset > 65524)) {
+                tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
+                tb->jmp_insn_offset[1] = TB_JMP_OFFSET_INVALID;
+                tb->link_opt[1] = 0;
+            } else {
+                tb->jmp_reset_offset[1] = offset + 8;
+                tb->jmp_insn_offset[1] = offset;
+            }
         }
         for (int i = 0; i < 2; i++) {
             int label_id = tb->s_data->tu_generation_offset_patch[i];
@@ -3192,8 +3206,9 @@ static void fix_jmp_insn_offset(int *label_pos, int split_ir2_num)
                 int offset = (label_pos[label_id] - split_ir2_num) * 4;
 
                 tb->s_data->tu_generation_offset_patch[i] =
-                    (tb->bool_flags & IS_HRAS_CALL) &&
-                    (offset < 0 || offset > 65524) ?
+                    ((tb->bool_flags & IS_HRAS_CALL) || latxs_tu_full_tier(tb)) &&
+                    (offset < 0 || offset > 65524 ||
+                     tb->jmp_insn_offset[i] == TB_JMP_OFFSET_INVALID) ?
                     TB_JMP_OFFSET_INVALID : offset;
             }
         }
@@ -3209,13 +3224,17 @@ static void fix_jmp_insn_offset(int *label_pos, int split_ir2_num)
          */
         int cp_off = 0;
         int label_id_cp0 = tb->jmp_cp_data[0];
-        if (label_id_cp0 != 0) {
+        if (latxs_tu_full_tier(tb) && tb->jmp_insn_offset[0] == TB_JMP_OFFSET_INVALID) {
+            tb->jmp_cp_data[0] = 0;
+        } else if (label_id_cp0 != 0) {
             cp_off = label_pos[label_id_0] - label_pos[label_id_cp0];
             g_assert((cp_off & ~TB_JMP_CP_DATA_OFF) == 0);
             tb->jmp_cp_data[0] = cp_off | TB_JMP_CP_DATA_VALID;
         }
         int label_id_cp1 = tb->jmp_cp_data[1];
-        if (label_id_cp1 != 0) {
+        if (latxs_tu_full_tier(tb) && tb->jmp_insn_offset[1] == TB_JMP_OFFSET_INVALID) {
+            tb->jmp_cp_data[1] = 0;
+        } else if (label_id_cp1 != 0) {
             cp_off = label_pos[label_id_1] - label_pos[label_id_cp1];
             g_assert((cp_off & ~TB_JMP_CP_DATA_OFF) == 0);
             tb->jmp_cp_data[1] = cp_off | TB_JMP_CP_DATA_VALID;
@@ -3434,7 +3453,7 @@ bool latxs_gpr_highbits_filter(IR2_INST *ir2)
 
 static int latxs_label_dispose_in_tu(TranslationBlock **tb_list,
         const RasTPCallLabels *ras_calls, void *const *direct_calls,
-        bool has_inline_hras_call)
+        bool has_inline_hras_call, int body_end_label)
 {
 #ifdef CONFIG_LATX_PROFILER
     int profile_addr_diff = 0;
@@ -3446,7 +3465,9 @@ static int latxs_label_dispose_in_tu(TranslationBlock **tb_list,
 #endif
     TRANSLATION_DATA *td = lsenv->tr_data;
     int label_nr = td->label_num;
-    g_autofree int *tb_starts = option_tu_hras ?
+    bool deferred_exits = option_tu_hras || option_tiered ||
+                          (in_aot_translate && latxs_tu_full_tier(tb_list[0]));
+    g_autofree int *tb_starts = deferred_exits ?
         g_new0(int, tu_data->tb_num) : NULL;
 
 #define MAX_ALLOC_SIZE 1877
@@ -3478,7 +3499,7 @@ static int latxs_label_dispose_in_tu(TranslationBlock **tb_list,
 #ifdef CONFIG_LATX_TU
         } else if (ir2_opc == LISA_TU_SPLIT) {
             td->curr_tb = tb_list[tb_num_in_tu++];
-            if (!option_tu_hras) {
+            if (!deferred_exits) {
                 fix_jmp_insn_offset(label_pos, split_ir2_num);
             } else {
                 tb_starts[tb_num_in_tu] = ir2_num;
@@ -3534,6 +3555,12 @@ static int latxs_label_dispose_in_tu(TranslationBlock **tb_list,
         }
         return TU_ASSEMBLE_ERR_HRAS_NJC_RANGE;
     }
+#ifdef CONFIG_SOFTMMU
+    if (in_aot_translate && latxs_tu_full_tier(tb_list[0])) {
+        g_assert(body_end_label > 0 && label_pos[body_end_label] > 0);
+        tu_data->aot_hot_tail_offset = label_pos[body_end_label] * 4;
+    }
+#endif
     fix_tu_cold_exit_offsets(tb_list, tb_num_in_tu + 1, label_pos);
     if (option_rastoptp) {
         for (int i = 0; i <= tb_num_in_tu; ++i) {
@@ -3564,7 +3591,7 @@ static int latxs_label_dispose_in_tu(TranslationBlock **tb_list,
      *                   when the tb is removed from buffer. the jmp inst use
      *                   this position to revert the original "fall through"
      */
-    if (option_tu_hras) {
+    if (deferred_exits) {
         /* Cold link labels are known only after scanning the entire TU. */
         for (int i = 0; i < tb_num_in_tu; i++) {
             td->curr_tb = tb_list[i];
@@ -3789,11 +3816,12 @@ int latxs_tr_ir2_emit_in_tu(TranslationBlock **tb_list, TRANSLATION_DATA *td,
 
 static inline int latxs_tr_ir2_assemble_in_tu(TranslationBlock **tb_list,
         const RasTPCallLabels *ras_calls, void *const *direct_calls,
-        bool has_inline_hras_call)
+        bool has_inline_hras_call, int body_end_label)
 {
     int label_result = latxs_label_dispose_in_tu(tb_list, ras_calls,
                                                 direct_calls,
-                                                has_inline_hras_call);
+                                                has_inline_hras_call,
+                                                body_end_label);
     if (label_result) {
         return label_result;
     }
@@ -3864,12 +3892,15 @@ int translate_tb_in_tu(uint32 tb_num_in_tu, TranslationBlock **tb_list)
         g_new0(RasTPCallLabels, tb_num_in_tu) : NULL;
     g_autofree HrasIndirectCallLabels *indirect_calls = option_tu_hras ?
         g_new0(HrasIndirectCallLabels, tb_num_in_tu) : NULL;
-    g_autoptr(GPtrArray) direct_calls = option_tu_hras ?
+    bool deferred_exits = option_tu_hras || option_tiered ||
+                          (in_aot_translate && latxs_tu_full_tier(tb_list[0]));
+    g_autoptr(GPtrArray) direct_calls = deferred_exits ?
         g_ptr_array_new_with_free_func(g_free) : NULL;
     int code_nr = 0;
     int code_size = 0;
     int is_buffer_overflow = 0;
     bool has_inline_hras_call = false;
+    int body_end_label = -1;
 
     TRANSLATION_DATA *td = lsenv->tr_data;
     if (direct_calls) g_ptr_array_set_size(direct_calls, tb_num_in_tu);
@@ -4015,6 +4046,13 @@ retranslate_one_tb_in_tu:
         add_tu_rel_entry(tb_list[tb_num_in_tu - 1]);
         curr_rel_entry_num = 0;
     }
+#ifdef CONFIG_SOFTMMU
+    if (in_aot_translate && latxs_tu_full_tier(tb_list[0])) {
+        IR2_OPND body_end = la_new_label();
+        body_end_label = body_end.val;
+        la_label(body_end);
+    }
+#endif
     latxs_tr_gen_tu_cold_exits(tb_num_in_tu, tb_list, indirect_calls,
                              direct_calls ? direct_calls->pdata : NULL);
     tb = tb_list[tb_num_in_tu - 1];
@@ -4063,7 +4101,8 @@ retranslate_one_tb_in_tu:
 
     code_nr = latxs_tr_ir2_assemble_in_tu(tb_list, ras_calls,
                                          direct_calls ? direct_calls->pdata : NULL,
-                                         has_inline_hras_call);
+                                         has_inline_hras_call,
+                                         body_end_label);
     if (code_nr == TU_ASSEMBLE_ERR_HRAS_NJC_RANGE) {
         latxs_tr_fini();
         return TU_TRANSLATE_FALLBACK;
@@ -4088,15 +4127,17 @@ retranslate_one_tb_in_tu:
         goto unlock_reset_return_flush;
     }
 
-    if (code_nr >= 0 && !tu_hras_local_branches_fit(code_nr)) {
+    if (code_nr >= 0 && (!tu_hras_local_branches_fit(code_nr) ||
+            (deferred_exits && (uint32_t)code_nr > (UINT32_C(1) << 25)))) {
         latxs_tr_fini();
         return TU_TRANSLATE_FALLBACK;
     }
 
 #if !defined(CONFIG_TCG_REGION_TREE_ENABLE)
-    if (option_tu_hras) {
+    if (deferred_exits) {
         for (int i = 0; i < tb_num_in_tu; ++i) {
-            if (!tu_hras_member_size_fits(tb_list[i]->ir2_num)) {
+            if (tb_list[i]->ir2_num > UINT16_MAX / 4 ||
+                !tu_hras_member_size_fits(tb_list[i]->ir2_num)) {
                 /* No member is published yet. Reuse ordinary-TB fallback
                  * rather than truncating the size used by host-PC lookup. */
                 latxs_tr_fini();
@@ -4219,14 +4260,33 @@ int ir1_is_eob_in_tu(IR1_INST *pir1)
     return 0;
 }
 
-static TranslationBlock* aot_tb_create(CPUState *cpu, target_ulong pc,
-        uintptr_t hva, TranslationBlock *aot_tb,
-        int max_insns, bool recorded)
+static TranslationBlock *aot_tb_create_internal(CPUState *cpu,
+        target_ulong pc, uintptr_t hva, TranslationBlock *aot_tb,
+        int max_insns, bool recorded, unsigned aot_size)
 {
     TranslationBlock* tb = NULL;
     CPUArchState *env = cpu->env_ptr;
-    /* tb_page_addr_t phys_pc, phys_p2; */
-    void *host_pc = NULL;
+    tb_page_addr_t page1 = -1;
+    const uint8_t *aot_page1 = NULL;
+
+#ifdef CONFIG_SOFTMMU
+    if (aot_size) {
+        tb_page_addr_t page0 = tb_page_addr0(aot_tb);
+
+        page1 = tb_page_addr1(aot_tb);
+        if (pc != aot_tb->pc || pc + aot_size < pc ||
+            !latx_hot_code_mapping(pc, aot_size, page0, page1, page0, page1) ||
+            !aot_host_pc_in_main_ram((void *)hva)) {
+            return NULL;
+        }
+        if (page1 != (tb_page_addr_t)-1) {
+            aot_page1 = qemu_ram_addr_to_host(page1);
+            if (!aot_host_pc_in_main_ram((void *)aot_page1)) {
+                return NULL;
+            }
+        }
+    }
+#endif
 
     if (unlikely(pc == 0)) {
         fprintf(stderr, "aot_tb_create pc == 0\n");
@@ -4252,7 +4312,7 @@ static TranslationBlock* aot_tb_create(CPUState *cpu, target_ulong pc,
     tb->cs_base = aot_tb->cs_base;
     tb->flags = aot_tb->flags;
     tb->cflags = aot_tb->cflags;
-    if (aot_file_code_view) {
+    if (aot_file_code_view || option_aot_hot) {
         max_insns = MIN(max_insns, aot_tb->icount);
     }
     tb->hva = hva;
@@ -4276,7 +4336,7 @@ static TranslationBlock* aot_tb_create(CPUState *cpu, target_ulong pc,
     tb_next_data_reset(tb);
     if (option_fast_itlb) {
     }
-    tb_set_page_addr1(tb, -1);
+    tb_set_page_addr1(tb, page1);
 
     set_mask_to_miscflags(tb, curr_mtcc(env),
                           MF_MTCC_ID_MASK, MF_MTCC_ID_SHIFT);
@@ -4321,9 +4381,13 @@ static TranslationBlock* aot_tb_create(CPUState *cpu, target_ulong pc,
     td->tb_too_large_pir1 = NULL;
     td->sys_eob_pir1 = NULL;
 
-    latxs_tr_sys_init(tb, max_insns, tcg_ctx->code_gen_highwater, host_pc);
+    latxs_tr_sys_init(tb, max_insns, tcg_ctx->code_gen_highwater, NULL);
     td->is_tu_mode = 1;
-    latxs_tr_disasm(tb);
+    if (aot_size) {
+        latxs_tr_disasm_aot_member(tb, aot_size, aot_page1);
+    } else {
+        latxs_tr_disasm(tb);
+    }
     if (td->deadlock_avoidance) {
 //        printf("%s:%d tu deadlock avoidance %d\n",
 //                __func__, __LINE__, td->deadlock_avoidance);
@@ -4355,6 +4419,13 @@ static TranslationBlock* aot_tb_create(CPUState *cpu, target_ulong pc,
         tb->s_data->eflag_use = aot_tb->s_data->eflag_use;
         tb->s_data->eflag_use_real = aot_tb->s_data->eflag_use_real;
     }
+#ifdef CONFIG_SOFTMMU
+    if (recorded && (aot_hot_region_save_enabled() ||
+                     (aot_file_code_view && latxs_tu_full_tier(aot_tb)))) {
+        tb->tier_hot = aot_tb->tier_hot;
+        tb->tier_aot_cold = !aot_tb->tier_hot;
+    }
+#endif
     tb->tc.ptr = NULL;
 
     /* if (!can_do_hamt(lsenv->cpu_state) != !(aot_tb->bool_flags & CAN_DO_HAMT)) { */
@@ -4375,6 +4446,21 @@ static TranslationBlock* aot_tb_create(CPUState *cpu, target_ulong pc,
     /*     exit(0); */
     /* } */
 
+    return tb;
+}
+
+static TranslationBlock *aot_tb_create(CPUState *cpu, target_ulong pc,
+        uintptr_t hva, TranslationBlock *aot_tb, int max_insns, bool recorded)
+{
+    unsigned size = recorded && aot_hot_region_save_enabled() &&
+        !aot_file_code_view ? aot_tb->size : 0;
+    TranslationBlock *tb = aot_tb_create_internal(cpu, pc, hva, aot_tb,
+                                                   max_insns, recorded, size);
+
+    if (tb && size && (tb->size != size || tb->icount != aot_tb->icount)) {
+        g_free(tb);
+        return NULL;
+    }
     return tb;
 }
 
@@ -4467,14 +4553,13 @@ static bool aot_runtime_edge_supported(const TranslationBlock *source,
  * its real fallthrough PC; optional branch exploration cannot use this link.
  */
 static int aot_find_runtime_target(TranslationBlock **templates, int count,
-                                   int source_id, int edge, target_ulong pc,
-                                   bool required_return)
+                                   const TranslationBlock *source, int edge,
+                                   target_ulong pc, bool required_return)
 {
-    if (source_id < 0 || source_id >= count ||
+    if (!source || !count ||
             (edge != TU_TB_INDEX_NEXT && edge != TU_TB_INDEX_TARGET)) {
         return -1;
     }
-    TranslationBlock *source = templates[source_id];
     uintptr_t target = qatomic_read(&source->jmp_dest[edge]);
     uintptr_t returned = required_return && edge == TU_TB_INDEX_NEXT ?
         qatomic_read(&source->ras_dest) : 0;
@@ -4584,7 +4669,7 @@ static bool aot_tu_add_template_pages(const TranslationBlock *tb,
 /* A mandatory return belongs to the current output TU, never to a
  * previously emitted TU with the same global guest key. The page set has
  * already rejected conflicting versions before a clone enters this list. */
-static TranslationBlock *aot_local_return(const TranslationBlock *source,
+static TranslationBlock *aot_local_successor(const TranslationBlock *source,
         target_ulong pc, uint32_t flags, int cflags)
 {
     for (uint32_t i = 0; i < tu_data->tb_num; i++) {
@@ -4753,7 +4838,9 @@ static TranslationBlock *aot_speculative_successor(CPUState *cpu,
     AOTSpecKey key;
     uintptr_t page_hva;
 
-    if (!spec || (!option_aot_tu_pretranslate && !required_return) || aot_file_code_view) {
+    if (option_aot_hot || !spec ||
+        (!option_aot_tu_pretranslate && !required_return) ||
+        aot_file_code_view) {
         return NULL;
     }
     if (tu_data->tb_num >= max_tb) {
@@ -4806,23 +4893,25 @@ static TranslationBlock *aot_tu_get_successor(TranslationBlock **templates,
         uint32_t flags, int cflags, int max_insns, TU_TB_START_TYPE mode,
         const TranslationBlock *entry, uint32_t max_tb,
         AOTTUExplorePage *pages, uint32_t *page_count,
-        TranslationBlock *source, int source_id, int edge,
-        int *source_ids, AOTSpecState *spec, bool required_return)
+        TranslationBlock *source, const TranslationBlock *source_template,
+        int edge, int *source_ids, AOTSpecState *spec, bool required_return,
+        bool preserve_members)
 {
-    if (required_return) {
-        TranslationBlock *local = aot_local_return(source, pc, flags, cflags);
+    if (required_return || preserve_members) {
+        TranslationBlock *local = aot_local_successor(source, pc, flags, cflags);
         if (local) {
             return local;
         }
     }
-    int left_id = aot_file_code_view || required_return ? 0 : entry_id;
+    int left_id = aot_file_code_view || required_return ||
+                  aot_hot_region_save_enabled() ? 0 : entry_id;
     bool crosses_page = get_page(source->pc) != get_page(pc);
     bool runtime_edge = !aot_file_code_view && crosses_page && source_ids &&
         aot_runtime_edge_supported(source, edge);
 
     int runtime_id = runtime_edge && source_ids ?
         aot_find_runtime_target(templates, template_count,
-                                source_id, edge, pc, required_return) : -1;
+                                source_template, edge, pc, required_return) : -1;
 
     if (runtime_edge && runtime_id < 0) {
         return NULL;
@@ -4858,8 +4947,8 @@ static TranslationBlock *aot_tu_get_successor(TranslationBlock **templates,
             return (TranslationBlock *)templates[id]->tc.ptr;
         }
         if (tu_data->tb_num >= max_tb ||
-            (aot_file_code_view && tu_data->ir1_num_in_tu +
-             templates[id]->icount >= MAX_IR1_IN_TU)) {
+            ((aot_file_code_view || aot_hot_region_save_enabled()) &&
+             templates[id]->icount > MAX_IR1_IN_TU - tu_data->ir1_num_in_tu)) {
             return NULL;
         }
         left_id = id + 1;
@@ -4870,6 +4959,19 @@ static TranslationBlock *aot_tu_get_successor(TranslationBlock **templates,
                 return NULL;
             }
             continue;
+        }
+        if (preserve_members) {
+            bool overlap = false;
+
+            for (unsigned j = 0; j < tu_data->tb_num; j++) {
+                const TranslationBlock *old = tu_data->tb_list[j];
+                overlap |= old->pc < tb->pc + tb->size &&
+                           tb->pc < old->pc + old->size;
+            }
+            if (overlap) {
+                g_free(tb);
+                return NULL;
+            }
         }
         /* Decode can change the page dependencies; commit only actual pages. */
         trial_count = *page_count;
@@ -4907,7 +5009,7 @@ static TranslationBlock *get_ts_successor(TranslationBlock **page_tb_list,
         int source_id, int edge, int *source_ids, AOTSpecState *spec, bool required_return)
 {
     if (required_return) {
-        TranslationBlock *local = aot_local_return(tb, pc, flags, cflags);
+        TranslationBlock *local = aot_local_successor(tb, pc, flags, cflags);
         if (local) {
             return local;
         }
@@ -4915,8 +5017,9 @@ static TranslationBlock *get_ts_successor(TranslationBlock **page_tb_list,
     if (cross_page) {
         return aot_tu_get_successor(page_tb_list, page_tb_num, entry_tb_id,
                 cpu, pc, flags, cflags, max_insns, mode, entry_template,
-                max_tb, pages, page_count, tb, source_id, edge, source_ids,
-                spec, required_return);
+                max_tb, pages, page_count, tb,
+                source_id < 0 ? NULL : page_tb_list[source_id], edge,
+                source_ids, spec, required_return, false);
     }
     if (get_page(tb->pc) != get_page(pc)) {
         return NULL;
@@ -5143,6 +5246,195 @@ static void ts_tb_explore(CPUState *cpu, TranslationBlock **page_tb_list,
             entry->cs_base, entry->flags, entry->cflags);
 }
 
+static TranslationBlock *aot_exact_successor(TranslationBlock **members,
+        int count, const TranslationBlock *from, target_ulong pc)
+{
+    int id = pc ? get_tb_id(members, 0, count - 1, pc,
+                            from->flags, from->cflags, true) : -1;
+
+    return id < 0 ? NULL : members[id];
+}
+
+/* A live TU may split a member when another member starts inside its decoded
+ * range. Re-decoding from the recorded boundary loses the split marker that
+ * lets the TU optimizer remove inherited flags. Restore the marker recorded
+ * in this owner only after a fresh decode reaches a same-page fallthrough
+ * at the saved split. A real system exit must retain its end marker. */
+static void aot_exact_restore_split_prefix(TranslationBlock **members,
+        TranslationBlock **templates, int index)
+{
+    TranslationBlock *source = templates[index];
+    TranslationBlock *source_next = templates[index + 1];
+    TranslationBlock *tb = members[index];
+    TranslationBlock *successor = members[index + 1];
+    struct separated_data *data = tb->s_data;
+
+    if (source->s_data->last_ir1_type != IR1_TYPE_SPLITED ||
+        data->last_ir1_type != IR1_TYPE_NORMAL || data->sys_eob_ir1_index >= 0 ||
+        data->tb_too_large_ir1_index != tb->icount - 1 ||
+        source->pc != tb->pc || source->size != tb->size ||
+        source->icount != tb->icount || source_next->pc != successor->pc ||
+        source_next->size != successor->size ||
+        source_next->icount != successor->icount ||
+        successor->pc != tb->pc + tb->size ||
+        data->x86_next_pc != successor->pc ||
+        data->next_tb[TU_TB_INDEX_NEXT] != successor ||
+        tb_page_addr1(tb) != -1 || get_page(tb->pc) != get_page(successor->pc) ||
+        get_page(tb_page_addr0(tb)) != get_page(tb_page_addr0(successor)) ||
+        successor->cs_base != tb->cs_base || successor->flags != tb->flags ||
+        successor->cflags != tb->cflags) {
+        return;
+    }
+
+    data->next_tb[TU_TB_INDEX_NEXT] = NULL;
+    data->next_tb[TU_TB_INDEX_TARGET] = NULL;
+    data->tu_jmp[TU_TB_INDEX_TARGET] = TB_JMP_RESET_OFFSET_INVALID;
+    data->tu_jmp[TU_TB_INDEX_NEXT] = TB_JMP_RESET_OFFSET_INVALID;
+    data->last_ir1_type = IR1_TYPE_SPLITED;
+    data->tb_too_large_ir1_index = -1;
+}
+
+static bool ts_tb_explore_exact(CPUState *cpu,
+        TranslationBlock **templates, int count)
+{
+    TranslationBlock **members = tu_data->tb_list;
+    int i;
+
+    tu_data->tb_num = 0;
+    tu_data->ir1_num_in_tu = 0;
+    g_assert(count > 0 && count <= MAX_TB_IN_AOT_TU);
+    for (i = 0; i < count; i++) {
+        TranslationBlock *source = templates[i];
+        TranslationBlock *tb = NULL;
+
+        if (source->size && source->icount && tb_page_addr0(source) != -1 &&
+            source->icount <= MAX_IR1_IN_TU - tu_data->ir1_num_in_tu) {
+            uintptr_t hva = aot_template_hva(source, 0, true);
+
+            if (hva) {
+                tb = aot_tb_create_internal(cpu, source->pc, hva, source,
+                        get_max_insns(source->cflags), true, source->size);
+            }
+        }
+
+        if (!tb || tb->icount != source->icount || tb->size != source->size) {
+            g_free(tb);
+            while (i) {
+                g_free(members[--i]);
+                members[i] = NULL;
+            }
+            tu_data->tb_num = 0;
+            tu_data->ir1_num_in_tu = 0;
+            return false;
+        }
+        tb->tier_hot = true;
+        tu_push_back(tb);
+    }
+
+    /* The save snapshot holds the original membership, with decoded edges
+     * available even when the live code had not chained to a successor. Only
+     * edges to another member are internal. Never consult the live TB hash. */
+    for (i = 0; i < count; i++) {
+        TranslationBlock *tb = members[i];
+        struct separated_data *data = tb->s_data;
+
+        templates[i]->bool_flags |= IS_AOT_TB;
+        templates[i]->tc.ptr = tb;
+        switch (data->last_ir1_type) {
+        case IR1_TYPE_BRANCH:
+            data->next_tb[TU_TB_INDEX_NEXT] = aot_exact_successor(members,
+                    count, tb, data->x86_next_pc);
+            /* fall through */
+        case IR1_TYPE_JUMP:
+            data->next_tb[TU_TB_INDEX_TARGET] = aot_exact_successor(members,
+                    count, tb, data->x86_target_pc);
+            break;
+        case IR1_TYPE_CALL:
+        case IR1_TYPE_CALLIN:
+        case IR1_TYPE_NORMAL:
+        case IR1_TYPE_SYSCALL:
+            data->next_tb[TU_TB_INDEX_NEXT] = aot_exact_successor(members,
+                    count, tb, data->x86_next_pc);
+            break;
+        default:
+            break;
+        }
+    }
+    if (latxs_tu_full_tier(templates[0])) {
+        for (i = 0; i + 1 < count; i++) {
+            aot_exact_restore_split_prefix(members, templates, i);
+        }
+    }
+    return true;
+}
+
+/* Extend an exact owner using decoded edges and the training snapshot. All
+ * original members stay in place; an optional successor may not split one.
+ * Crossing into a new virtual page requires a witnessed link to its TB. */
+static void aot_extend_exact(CPUState *cpu, TranslationBlock **owner,
+        int owner_count, TranslationBlock **ordinary, int ordinary_count,
+        int *source_ids)
+{
+    AOTTUExplorePage pages[AOT_TU_EXPLORE_MAX_PAGES];
+    uint32_t page_count = 0;
+    TranslationBlock **members = tu_data->tb_list;
+    TranslationBlock *entry = members[0];
+
+    for (int i = 0; i < owner_count; i++) {
+        if (!aot_tu_add_template_pages(members[i], pages, &page_count)) {
+            return;
+        }
+    }
+    for (unsigned i = 0; i < tu_data->tb_num; i++) {
+        const TranslationBlock *original = i < owner_count ? owner[i] :
+                                            ordinary[source_ids[i]];
+        TranslationBlock *source = members[i];
+        struct separated_data *data = source->s_data;
+
+        for (int edge = 0; edge < 2; edge++) {
+            bool call = data->last_ir1_type == IR1_TYPE_CALL ||
+                        data->last_ir1_type == IR1_TYPE_CALLIN;
+            target_ulong pc = edge == TU_TB_INDEX_TARGET ? data->x86_target_pc :
+                                                          data->x86_next_pc;
+            if (data->next_tb[edge] || !pc ||
+                !aot_runtime_edge_supported(source, edge)) {
+                continue;
+            }
+            TranslationBlock *tb = aot_tu_get_successor(ordinary,
+                ordinary_count, 0, cpu, pc, entry->flags, entry->cflags,
+                get_max_insns(entry->cflags), TU_TB_START_NORMAL, entry,
+                MAX_TB_IN_AOT_TU, pages, &page_count, source, original, edge,
+                source_ids, NULL, call && latxs_hras_aot_translate(), true);
+            if (tb) {
+                /* One TU must use a uniform optimized layout. Heat on disk
+                 * describes the region; no extra execution credit is added. */
+                tb->tier_hot = true;
+#ifdef CONFIG_SOFTMMU
+                tb->tier_aot_cold = false;
+#endif
+                data->next_tb[edge] = tb;
+            }
+        }
+    }
+    qsort(members, tu_data->tb_num, sizeof(*members), tb_sort_cmp);
+}
+
+uint32_t latxs_aot_tu_tier_info(TranslationBlock **members, int count)
+{
+#ifdef CONFIG_SOFTMMU
+    if (tu_data->aot_hot_tail_offset) {
+        bool hot = false;
+
+        for (int i = 0; i < count; i++) {
+            hot |= members[i]->tier_hot;
+        }
+        return (hot ? AOT_TU_TIER_HOT : AOT_TU_TIER_COLD) |
+               tu_data->aot_hot_tail_offset;
+    }
+#endif
+    return 0;
+}
+
 /*
  * AOT starts from observed TBs, then explores direct same-page successors just
  * like JIT TU discovery. Speculative TBs are compiler input, not execution
@@ -5201,7 +5493,7 @@ static TranslationBlock *aot_tu_successor(AOTTUPage *page, CPUState *cpu,
         return NULL;
     }
     if (required_return) {
-        TranslationBlock *local = aot_local_return(from, pc,
+        TranslationBlock *local = aot_local_successor(from, pc,
                                                    from->flags, from->cflags);
         if (local) {
             return local;
@@ -5224,7 +5516,8 @@ static TranslationBlock *aot_tu_successor(AOTTUPage *page, CPUState *cpu,
     }
     record = g_hash_table_lookup(page->records, &key);
     if (!record) {
-        if (!option_aot_tu_pretranslate && !required_return) {
+        if (option_aot_hot ||
+            (!option_aot_tu_pretranslate && !required_return)) {
             return NULL;
         }
         /*
@@ -5431,36 +5724,72 @@ static int aot_full_pc_cmp(const void *ap, const void *bp)
     return 0;
 }
 
-static void release_cross_page_tu(TranslationBlock **tb_templates,
-        int template_count, bool retry)
+static uintptr_t aot_owner_identity(const TranslationBlock *tb)
+{
+    return tb_is_tu(tb) ? tb_tu_identity(tb) : (uintptr_t)tb;
+}
+
+static int aot_owner_cmp(const void *ap, const void *bp)
+{
+    const TranslationBlock *a = *(TranslationBlock * const *)ap;
+    const TranslationBlock *b = *(TranslationBlock * const *)bp;
+    uintptr_t owner_a = aot_owner_identity(a);
+    uintptr_t owner_b = aot_owner_identity(b);
+
+    if (owner_a != owner_b) {
+        return owner_a < owner_b ? -1 : 1;
+    }
+    return aot_full_pc_cmp(ap, bp);
+}
+
+static int aot_template_index(TranslationBlock **templates, int count,
+                              const TranslationBlock *key,
+                              const TranslationBlock *clone)
+{
+    int id = count ? get_tb_id(templates, 0, count - 1,
+                              key->pc, key->flags, key->cflags, true) : -1;
+
+    while (id > 0 && templates[id - 1]->pc == key->pc &&
+           templates[id - 1]->flags == key->flags &&
+           templates[id - 1]->cflags == key->cflags) {
+        id--;
+    }
+    for (; id >= 0 && id < count && templates[id]->pc == key->pc &&
+           templates[id]->flags == key->flags &&
+           templates[id]->cflags == key->cflags; id++) {
+        if (clone ? templates[id]->tc.ptr == clone : templates[id] == key) {
+            return id;
+        }
+    }
+    return -1;
+}
+
+static bool aot_release_template(TranslationBlock **templates, int count,
+                                 const TranslationBlock *tb, bool retry)
+{
+    int id = aot_template_index(templates, count, tb, tb);
+
+    if (id < 0) {
+        return false;
+    }
+    templates[id]->tc.ptr = NULL;
+    if (retry) {
+        templates[id]->bool_flags &= ~IS_AOT_TB;
+    }
+    return true;
+}
+
+static void release_aot_region(TranslationBlock **templates, int count,
+        TranslationBlock **extra, int extra_count, bool retry)
 {
     for (int i = 0; i < tu_data->tb_num; i++) {
         TranslationBlock *tb = tu_data->tb_list[i];
-        int template_id;
 
         if (!tb) {
             continue;
         }
-        template_id = get_tb_id(tb_templates, 0, template_count - 1,
-                                tb->pc, tb->flags, tb->cflags, true);
-        while (template_id > 0 &&
-                tb_templates[template_id - 1]->pc == tb->pc &&
-                tb_templates[template_id - 1]->flags == tb->flags &&
-                tb_templates[template_id - 1]->cflags == tb->cflags) {
-            template_id--;
-        }
-        while (template_id >= 0 && template_id < template_count &&
-                tb_templates[template_id]->pc == tb->pc &&
-                tb_templates[template_id]->flags == tb->flags &&
-                tb_templates[template_id]->cflags == tb->cflags) {
-            if (tb_templates[template_id]->tc.ptr == tb) {
-                tb_templates[template_id]->tc.ptr = NULL;
-                if (retry) {
-                    tb_templates[template_id]->bool_flags &= ~IS_AOT_TB;
-                }
-                break;
-            }
-            template_id++;
+        if (!aot_release_template(templates, count, tb, retry) && extra_count) {
+            aot_release_template(extra, extra_count, tb, retry);
         }
         free(tb);
         tu_data->tb_list[i] = NULL;
@@ -5468,8 +5797,9 @@ static void release_cross_page_tu(TranslationBlock **tb_templates,
     tu_data->tb_num = 0;
 }
 
-bool retranslate_by_tu_cross_page(CPUState *cpu,
+static bool retranslate_aot_regions(CPUState *cpu,
         TranslationBlock **tb_templates, int tb_num,
+        TranslationBlock **seeds, int seed_count,
         AOTCrossPageTUVisitor visitor, void *opaque)
 {
     int retry_count = 0;
@@ -5482,7 +5812,9 @@ bool retranslate_by_tu_cross_page(CPUState *cpu,
         return false;
     }
 
-    qsort(tb_templates, tb_num, sizeof(*tb_templates), aot_full_pc_cmp);
+    if (!seeds) {
+        qsort(tb_templates, tb_num, sizeof(*tb_templates), aot_full_pc_cmp);
+    }
     source_ids = g_try_new(int, MAX_TB_IN_AOT_TU + 1);
     if (!source_ids) {
         fprintf(stderr, "[AOT][Save] Failed to initialize TU explore index\n");
@@ -5503,12 +5835,17 @@ bool retranslate_by_tu_cross_page(CPUState *cpu,
         spec_state.pending = spec_pending;
         spec = &spec_state;
     }
-    for (int i = 0; i < tb_num; i++) {
-        tb_templates[i]->bool_flags &= ~IS_AOT_TB;
-        tb_templates[i]->tc.ptr = NULL;
+    if (!seeds) {
+        for (int i = 0; i < tb_num; i++) {
+            tb_templates[i]->bool_flags &= ~IS_AOT_TB;
+            tb_templates[i]->tc.ptr = NULL;
+        }
     }
 
-    for (int i = 0; i < tb_num; i++) {
+    for (int root = 0; root < seed_count; root++) {
+        int i = seeds ? aot_template_index(tb_templates, tb_num,
+                                           seeds[root], NULL) : root;
+        g_assert(i >= 0);
         if (tb_templates[i]->bool_flags & IS_AOT_TB) {
             continue;
         }
@@ -5531,11 +5868,31 @@ bool retranslate_by_tu_cross_page(CPUState *cpu,
                 entry_rejected++;
                 break;
             }
+#ifdef CONFIG_SOFTMMU
+            if (!aot_file_code_view && !option_aot_hot &&
+                    !aot_llvm_codegen_enabled() && tucp_fast_tu_direct() &&
+                    tucp_fast_direct_check()) {
+                for (unsigned j = 0; j < attempted; j++) {
+                    tu_data->tb_list[j]->tier_aot_cold = true;
+                }
+            }
+            if (aot_file_code_view) {
+                bool optimized = false;
+
+                for (unsigned j = 0; j < attempted; j++) {
+                    optimized |= latxs_tu_full_tier(tu_data->tb_list[j]);
+                }
+                for (unsigned j = 0; optimized && j < attempted; j++) {
+                    TranslationBlock *tb = tu_data->tb_list[j];
+                    tb->tier_aot_cold = !tb->tier_hot;
+                }
+            }
+#endif
             if ((aot_file_code_view && aot_file_code_view->failed) ||
                 translate_tu(cpu, attempted, tu_data->tb_list) !=
                     TU_TRANSLATE_OK) {
                 fprintf(stderr, "%s:%d error!\n", __func__, __LINE__);
-                release_cross_page_tu(tb_templates, tb_num, false);
+                release_aot_region(tb_templates, tb_num, NULL, 0, false);
                 g_free(source_ids); source_ids = NULL;
                 return false;
             }
@@ -5557,7 +5914,7 @@ bool retranslate_by_tu_cross_page(CPUState *cpu,
              * remain eligible for later TUs; already saved TUs stay marked.
              * Always rebuild IR and links, never truncate optimized code.
              */
-            release_cross_page_tu(tb_templates, tb_num, retry);
+            release_aot_region(tb_templates, tb_num, NULL, 0, retry);
             if (result == AOT_TU_SAVE_ERROR) {
                 g_free(source_ids); source_ids = NULL;
                 return false;
@@ -5590,6 +5947,185 @@ bool retranslate_by_tu_cross_page(CPUState *cpu,
     }
     g_free(source_ids); source_ids = NULL;
     return true;
+}
+
+bool retranslate_by_tu_cross_page(CPUState *cpu,
+        TranslationBlock **tb_templates, int tb_num,
+        AOTCrossPageTUVisitor visitor, void *opaque)
+{
+    return retranslate_aot_regions(cpu, tb_templates, tb_num, NULL, tb_num,
+                                   visitor, opaque);
+}
+
+static bool aot_exact_owner_member(const TranslationBlock *tb,
+        const TranslationBlock *anchor, uintptr_t owner)
+{
+    return tb_is_tu(tb) && tb->tc.ptr && tb_tu_identity(tb) == owner &&
+           !(tb->bool_flags & IS_AOT_TB) && tb->tier_hot &&
+           !(tb_cflags(tb) & (CF_INVALID | CF_NO_ACTIVE)) &&
+           tb->cs_base == anchor->cs_base && tb->flags == anchor->flags &&
+           tb->cflags == anchor->cflags;
+}
+
+/* QHT supplies the live canonical entries. A fork can catch a TU partway
+ * through publication, so a chain alone is insufficient: every member must
+ * also occur in the snapshot or already be registered as owner-local. */
+static int aot_collect_exact_owner(TranslationBlock **group, int group_count,
+                                   TranslationBlock **members, int limit)
+{
+    TranslationBlock *anchor = group[0], *tb = anchor, *prev;
+    uintptr_t owner = aot_owner_identity(anchor);
+    int count = 0, canonical = 0;
+
+    if (group_count > limit || !aot_exact_owner_member(anchor, anchor, owner)) {
+        return 0;
+    }
+    for (int i = 1; tb->s_data->next_tb[0]; i++) {
+        prev = tb->s_data->next_tb[0];
+        if (i >= limit || !aot_exact_owner_member(prev, anchor, owner) ||
+                !tb_is_lookup_private(prev) || prev->pc >= tb->pc ||
+                prev->s_data->next_tb[1] != tb) {
+            return 0;
+        }
+        tb = prev;
+    }
+    for (prev = NULL; tb; prev = tb, tb = tb->s_data->next_tb[1]) {
+        if (count == limit || !aot_exact_owner_member(tb, anchor, owner) ||
+                tb->s_data->next_tb[0] != prev || (prev && tb->pc <= prev->pc)) {
+            return 0;
+        }
+        if (!tb_is_lookup_private(tb) &&
+                (canonical == group_count || tb != group[canonical++])) {
+            return 0;
+        }
+        members[count++] = tb;
+    }
+    return canonical == group_count ? count : 0;
+}
+
+bool retranslate_by_tu_owner_cross_page(CPUState *cpu,
+        TranslationBlock **tb_templates, int tb_num, int seed_count,
+        AOTCrossPageTUVisitor visitor, void *opaque)
+{
+    if (!aot_hot_region_save_enabled() || aot_file_code_view || !tb_num) {
+        return retranslate_by_tu_cross_page(cpu, tb_templates, seed_count,
+                                             visitor, opaque);
+    }
+
+    /* The save selection puts observed owners first, followed by ranked
+     * ordinary seeds and then ordinary neighbours. Sort only the indexes. */
+    int hot_count = 0;
+    while (hot_count < seed_count && tb_templates[hot_count]->tier_hot) {
+        hot_count++;
+    }
+    int ordinary_count = tb_num - hot_count;
+    int ordinary_seeds = seed_count - hot_count;
+    TranslationBlock **ordinary = tb_templates + hot_count;
+    g_autofree TranslationBlock **seeds = g_memdup2(ordinary,
+                                        ordinary_seeds * sizeof(*seeds));
+    int limit = MAX_TB_IN_AOT_TU;
+    g_autofree int *source_ids = g_new(int, limit);
+    g_autofree TranslationBlock **owner_members =
+        g_new(TranslationBlock *, limit);
+    unsigned expanded = 0, extra_members = 0, exact_owners = 0;
+    unsigned local_members = 0;
+
+    for (int i = 0; i < ordinary_count; i++) {
+        ordinary[i]->bool_flags &= ~IS_AOT_TB;
+        ordinary[i]->tc.ptr = NULL;
+    }
+    qsort(tb_templates, hot_count, sizeof(*tb_templates), aot_owner_cmp);
+    qsort(ordinary, ordinary_count, sizeof(*ordinary), aot_full_pc_cmp);
+    for (int first = 0; first < hot_count;) {
+        TranslationBlock **group = tb_templates + first;
+        uintptr_t owner = aot_owner_identity(group[0]);
+        int last = first + 1;
+
+        while (last < hot_count && aot_owner_identity(tb_templates[last]) == owner) {
+            last++;
+        }
+        int group_count = last - first;
+        int count = aot_collect_exact_owner(group, group_count,
+                                            owner_members, limit);
+
+        for (int i = 0; i < count; i++) {
+            owner_members[i]->tc.ptr = NULL;
+        }
+        AOTCrossPageTUResult saved = AOT_TU_SAVE_RETRY;
+        bool extend = ordinary_count != 0;
+        while (count) {
+            uint64_t checkpoint = latxs_ghbr_stats_checkpoint();
+
+            if (!ts_tb_explore_exact(cpu, owner_members, count)) {
+                latxs_ghbr_stats_restore(checkpoint);
+                break;
+            }
+            TranslationBlock **members = tu_data->tb_list;
+            void *code_start = qatomic_read(&tcg_ctx->code_gen_ptr);
+
+            if (extend) {
+                aot_extend_exact(cpu, owner_members, count, ordinary,
+                                 ordinary_count, source_ids);
+            }
+            int member_count = tu_data->tb_num;
+            int added = member_count - count;
+            tu_optimize_ir1(cpu, members, member_count, owner_members[0]->cs_base,
+                            owner_members[0]->flags, owner_members[0]->cflags);
+            int result = translate_tu(cpu, member_count, members);
+            bool same_bounds = result == TU_TRANSLATE_OK;
+
+            for (int i = 0; same_bounds && i < count; i++) {
+                const TranslationBlock *member = owner_members[i]->tc.ptr;
+                same_bounds = member->size == owner_members[i]->size &&
+                              member->icount == owner_members[i]->icount;
+            }
+            if (same_bounds) {
+                saved = visitor(members, member_count, opaque);
+            } else if (result == TU_TRANSLATE_OK ||
+                       result == TU_TRANSLATE_FALLBACK) {
+                unsigned mtcc_id = curr_mtcc(cpu->env_ptr);
+                clear_tu_rel_table();
+                qatomic_set(&tcg_ctx->code_gen_ptr, code_start);
+                tcg_ctx->data_gen_ptr = NULL;
+                region_reset_search(mtcc_id);
+                if (option_split_tb) {
+                    region_reset_tb(mtcc_id);
+                }
+            } else {
+                saved = AOT_TU_SAVE_ERROR;
+            }
+            release_aot_region(owner_members, count, ordinary, ordinary_count,
+                               saved != AOT_TU_SAVE_OK);
+            if (saved == AOT_TU_SAVE_OK) {
+                latxs_ghbr_stats_commit();
+                exact_owners++;
+                local_members += count - group_count;
+                expanded += added > 0;
+                extra_members += added;
+            } else {
+                latxs_ghbr_stats_restore(checkpoint);
+            }
+            if (saved != AOT_TU_SAVE_RETRY || !added) {
+                break;
+            }
+            /* An invalid optional neighbour must not lose a valid owner. */
+            extend = false;
+        }
+        if (saved == AOT_TU_SAVE_ERROR) {
+            return false;
+        }
+        if (saved == AOT_TU_SAVE_RETRY) {
+            aot_verbose_log("[AOT][Save] Skip hot TU at " TARGET_FMT_lx
+                            ": %d members in snapshot\n", group[0]->pc, group_count);
+        }
+        first = last;
+    }
+    fprintf(stderr, "[LATS-AOT-REGIONS] owners=%u expanded=%u added=%u "
+            "ordinary_seeds=%d ordinary_templates=%d local_members=%u\n",
+            exact_owners, expanded, extra_members, ordinary_seeds,
+            ordinary_count, local_members);
+    return !ordinary_seeds || retranslate_aot_regions(cpu, ordinary,
+                ordinary_count, seeds, ordinary_seeds, visitor, opaque);
 }
 
 static TranslationBlock* create_check_tb(CPUState *cpu, TranslationBlock *aot_tb,

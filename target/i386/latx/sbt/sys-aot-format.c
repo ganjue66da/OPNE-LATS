@@ -1797,6 +1797,59 @@ static bool aot_hras_call_loads_valid(const aot_block *block,
     return true;
 }
 
+/* An outlined conditional check belongs to the branch's source member,
+ * even though it is stored after the final member body. Its two writable
+ * sites must stay in that shared tail and must not alias a preceding exit. */
+static bool aot_hot_exit_valid(const aot_block *block, int edge,
+        const uint8_t *code, uint64_t code_size, uint64_t tail_start,
+        uint64_t *previous_end)
+{
+    uint16_t jump = block->jmp_insn_offset[edge];
+    uint16_t reset = block->jmp_reset_offset[edge];
+    uint16_t patch = block->tu_generation_offset_patch[edge];
+    uint16_t cp = block->jmp_cp_data[edge];
+    uint64_t slot = block->tc.offset_in_tu + jump;
+
+    if (jump == TB_JMP_OFFSET_INVALID) {
+        return patch == TB_JMP_OFFSET_INVALID;
+    }
+    if (slot < tail_start) {
+        return patch == TB_JMP_OFFSET_INVALID ||
+               (block->tc.offset_in_tu + patch + 8 <= tail_start &&
+                patch + 8U <= (uint64_t)block->ir2_num * 4);
+    }
+    uint64_t cp_bytes = (cp & TB_JMP_CP_DATA_OFF) * 4U;
+    if (block->last_ir1_type != IR1_TYPE_BRANCH || (jump & 3) ||
+        reset != jump + 8U || slot + 8 > code_size ||
+        (cp & ~TB_JMP_CP_DATA_OFF) != TB_JMP_CP_DATA_VALID ||
+        cp_bytes < 8 || cp_bytes > slot - tail_start ||
+        slot - cp_bytes < *previous_end) {
+        return false;
+    }
+    uint32_t words[2];
+    memcpy(words, code + slot, sizeof(words));
+    /* With no local IRQ branch to skip, the compact link starts with a
+     * NOP and falls through to the first instruction of the normal exit.
+     * The linker saves both words in this case and restores them on unlink. */
+    if (block->link_opt[edge] == 1 ? words[0] != 0x03400000 :
+        (block->link_opt[edge] != 0 ||
+         words[0] != 0x50000800 || words[1] != 0x03400000)) {
+        return false;
+    }
+    if (patch != TB_JMP_OFFSET_INVALID) {
+        if (block->tc.offset_in_tu + patch != slot - cp_bytes) {
+            return false;
+        }
+        memcpy(words, code + slot - cp_bytes, sizeof(words));
+        /* LU12I.W $a0, 0; ORI $a0, $a0, 0 (unlinked generation slot). */
+        if (words[0] != 0x14000004 || words[1] != 0x03800084) {
+            return false;
+        }
+    }
+    *previous_end = slot + 8;
+    return true;
+}
+
 static bool aot_ras_tp_generation_patch_valid(const aot_block *block,
                                             uint16_t patch,
                                             uint64_t member_start,
@@ -1949,7 +2002,9 @@ bool validate_aot_layout_with_native_core(const void *mem_ptr,
                         tu->page_count == 0 ||
                         tu->page_count > AOT_TU_MAX_PAGES ||
                         !tu->tu_id ||
-                        tu->reserved != 0 ||
+                        (tu->tier_info &&
+                         (tu->tier_info & AOT_TU_TIER_MASK) != AOT_TU_TIER_COLD &&
+                         (tu->tier_info & AOT_TU_TIER_MASK) != AOT_TU_TIER_HOT) ||
                         __builtin_mul_overflow((size_t)tu->page_count,
                             sizeof(*tu_pages), &page_bytes) ||
                         __builtin_mul_overflow((size_t)tu->tb_count,
@@ -2008,6 +2063,13 @@ bool validate_aot_layout_with_native_core(const void *mem_ptr,
                             (unsigned long long)minimum_size, tu->tu_sum_size);
                     return false;
                 }
+                uint64_t hot_tail = tu->tier_info & ~AOT_TU_TIER_MASK;
+                uint64_t previous_tail_exit = hot_tail;
+                if (tu->tier_info &&
+                    (!hot_tail || hot_tail > blocks[0].tu_size ||
+                     hot_tail < blocks[tu->tb_count - 1].tc.offset_in_tu)) {
+                    return false;
+                }
                 expected_size = minimum_size;
                 for (uint32_t j = 0; j < tu->tb_count; j++) {
                     uint64_t ir2_end;
@@ -2055,7 +2117,7 @@ bool validate_aot_layout_with_native_core(const void *mem_ptr,
                                 ((patch & 3) ||
                                  __builtin_add_overflow((uint64_t)patch,
                                      UINT64_C(8), &patch_end) ||
-                                 patch_end > block_ir2_size ||
+                                 (patch_end > block_ir2_size && !hot_tail) ||
                                  !aot_ras_tp_generation_patch_valid(&blocks[j],
                                      patch, blocks[j].tc.offset_in_tu,
                                      tail->aot_tu_codegen_flags))) {
@@ -2100,6 +2162,16 @@ bool validate_aot_layout_with_native_core(const void *mem_ptr,
                             (const uint8_t *)blocks + block_bytes,
                             blocks[0].tu_size, blocks[j].tc.offset_in_tu)) {
                         return false;
+                    }
+                    for (int k = 0; hot_tail && k < 2; k++) {
+                        if (!aot_hot_exit_valid(&blocks[j], k,
+                                (const uint8_t *)blocks + block_bytes,
+                                blocks[0].tu_size, hot_tail,
+                                &previous_tail_exit)) {
+                            fprintf(stderr, "[AOT] Layout: invalid outlined exit "
+                                    "page=%u block=%u edge=%d\n", i, j, k);
+                            return false;
+                        }
                     }
                     if (!aot_ras_tp_code_valid(&blocks[j],
                             (const uint8_t *)blocks + block_bytes,

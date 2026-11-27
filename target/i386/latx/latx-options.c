@@ -57,6 +57,7 @@ int option_tb_pcrel = 0;
 int option_page_pcrel = 0;
 int option_sys_aot;
 int option_aot_save;
+int option_aot_ijmp = 1;
 int option_tiered;
 int option_aot_hot;
 int option_aot_hot_layout;
@@ -73,6 +74,18 @@ int option_aot_gpr_highbits;
 int option_tu_gpr_highbits;
 int option_aot_cross_page_tu;
 int option_llvm_aot = 0;
+
+bool aot_llvm_codegen_enabled(void)
+{
+    const char *env = getenv("LATS_LLVM_AOT");
+
+    if (env) {
+        return env[0] != '\0' && strcmp(env, "0") != 0 &&
+               g_ascii_strcasecmp(env, "off") != 0 &&
+               g_ascii_strcasecmp(env, "false") != 0;
+    }
+    return option_llvm_aot != 0;
+}
 
 int option_tb_record = 0;
 const char *option_tb_record_path = NULL;
@@ -1020,9 +1033,28 @@ QemuOptsList qemu_latx_opts = {
             .type = QEMU_OPT_BOOL,
             .help = "translate cold code as TBs and promote hot regions to TU",
         }, {
+            .name = "aothot",
+            .type = QEMU_OPT_BOOL,
+            .help = "save admitted hot code (defaults to tiered; separate cache)",
+        }, {
+            .name = "aothotlayout",
+            .type = QEMU_OPT_BOOL,
+            .help = "require use of the cached layout "
+                    "(only off is supported for this legacy switch)",
+        }, {
+            .name = "aotcoverage",
+            .type = QEMU_OPT_NUMBER,
+            .help = "tiered native AOT user TB coverage, 0 to 100 percent "
+                    "(default: 0, saves only admitted hot code)",
+        }, {
+            .name = "aotijmp",
+            .type = QEMU_OPT_BOOL,
+            .help = "record indirect jump edges when saving AOT "
+                    "(default: off for native tiered hot AOT)",
+        }, {
             .name = "aotfork",
             .type = QEMU_OPT_BOOL,
-            .help = "fork AOT cache saves on code-cache flush (default: off)",
+            .help = "fork AOT saves on code-cache flush (default: on for tiered hot AOT)",
         }, {
             .name = "waitaot",
             .type = QEMU_OPT_BOOL,
@@ -1640,7 +1672,6 @@ void latx_parse_options(QemuOpts *opts)
     parse_options_bool("aes", option_aes_opt);
     parse_options_bool("aotsys", option_sys_aot);
     parse_options_bool("aotsys", option_aot_save);
-    parse_options_bool("aotfork", option_aot_fork);
     parse_options_bool("waitaot", option_wait_aot);
     parse_options_bool("llvmaot", option_llvm_aot);
     parse_options_bool("aotsys", option_aot_load);
@@ -1711,13 +1742,40 @@ void latx_parse_options(QemuOpts *opts)
         }
     }
     parse_options_bool("tiered", option_tiered);
+    option_aot_hot = option_tiered;
+    parse_options_bool("aothot", option_aot_hot);
+    parse_options_bool("aothotlayout", option_aot_hot_layout);
+    option_aot_hot_lookup = aot_tu_enabled() && jit_tu_enabled() &&
+        option_tiered && option_aot_hot && option_aot_load &&
+        !option_aot_save && !aot_llvm_codegen_enabled();
+    if (option_aot_hot_layout) {
+        error_report("aothotlayout=on is unsupported; AOT hits execute saved code");
+        exit(EXIT_FAILURE);
+    }
+    opt = qemu_opt_find(opts, "aotcoverage");
+    if (opt) {
+        if (opt->value.uint > 100) {
+            error_report("aotcoverage must be between 0 and 100");
+            exit(EXIT_FAILURE);
+        }
+        option_aot_coverage = opt->value.uint;
+    }
+    option_aot_ijmp = !option_tiered || !option_aot_hot ||
+                      aot_llvm_codegen_enabled();
+    parse_options_bool("aotijmp", option_aot_ijmp);
+    option_aot_fork = option_tiered && option_aot_hot;
+    parse_options_bool("aotfork", option_aot_fork);
+    if (option_aot_hot && jit_tu_enabled() && !option_tiered) {
+        error_report("aothot with JIT TU requires tiered=on");
+        exit(EXIT_FAILURE);
+    }
     if (option_tiered && !jit_tu_enabled()) {
         error_report("tiered requires JIT TU support and tumode=jit/both");
         exit(EXIT_FAILURE);
     }
 #ifndef CONFIG_SOFTMMU
-    if (option_tiered) {
-        error_report("tiered is a system-mode option");
+    if (option_tiered || option_aot_hot) {
+        error_report("tiered/aothot are system-mode options");
         exit(EXIT_FAILURE);
     }
 #endif
@@ -1998,6 +2056,14 @@ void dump_latxs_options(void)
     latx_options_printf("[LATX-SYS] aes opt = %d\n", option_aes_opt);
     latx_options_printf("[LATX-SYS] aot sys opt = %d\n", option_sys_aot);
     latx_options_printf("[LATX-SYS] aot save opt = %d\n", option_aot_save);
+    latx_options_printf("[LATX-SYS] aot indirect jump recording = %d\n",
+                        !!(option_aot_save && option_aot_ijmp &&
+                           aot_tu_enabled()));
+    latx_options_printf("[LATX-SYS] aot flush save opt = %d\n",
+                        option_aot_fork && option_sys_aot &&
+                        option_aot_save);
+    latx_options_printf("[LATX-SYS] tiered = %d, hot AOT = %d\n",
+                        option_tiered, option_aot_hot);
     latx_options_printf("[LATX-SYS] aot load opt = %d\n", option_aot_load);
     latx_options_printf("[LATX-SYS] aot GPR high-bits opt = %d\n",
                         option_aot_gpr_highbits);

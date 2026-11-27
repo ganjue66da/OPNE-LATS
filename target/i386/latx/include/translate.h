@@ -70,7 +70,8 @@ void latxs_tr_sync_region_offset(int mtcc_id);
 uint8_t latxs_cpu_read_code_via_qemu(CPUX86State *env, ADDRX pc);
 void latxs_tr_disasm(TranslationBlock *);
 const uint8_t *latxs_ir1_bytes(void);
-IR1_INST *latxs_get_ir1_list(TranslationBlock *, ADDRX, int *);
+void latxs_tr_disasm_aot_member(TranslationBlock *tb, unsigned size,
+                               const uint8_t *page1);
 
 void latxs_tr_data_reset(TranslationBlock *tb);
 void latxs_tr_sys_init(TranslationBlock *, int max, void *code_highwater, void *host_pc);

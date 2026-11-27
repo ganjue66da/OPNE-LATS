@@ -224,6 +224,7 @@ extern int option_aot_gpr_highbits;
 extern int option_tu_gpr_highbits;
 extern int option_aot_cross_page_tu;
 extern int option_llvm_aot;
+bool aot_llvm_codegen_enabled(void);
 
 static inline bool jit_tu_requested(void)
 {

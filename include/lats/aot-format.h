@@ -523,6 +523,12 @@ typedef struct page_head {
     int32_t curr_page_sum_size;
 } page_head;
 
+/* The low bits record heat. For either marked tier, the upper bits locate
+ * the boundary between fully optimized bodies and their shared tails. */
+#define AOT_TU_TIER_HOT 1U
+#define AOT_TU_TIER_COLD 2U
+#define AOT_TU_TIER_MASK 3U
+
 typedef struct aot_tu_head {
     uint32_t tb_magic;
     uint32_t tu_sum_size;
@@ -531,7 +537,7 @@ typedef struct aot_tu_head {
     uint64_t first_pc;
     uint64_t tu_id;
     uint32_t page_count;
-    uint32_t reserved;
+    uint32_t tier_info;
 } aot_tu_head;
 
 /*

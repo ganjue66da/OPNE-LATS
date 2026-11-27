@@ -99,6 +99,14 @@ static void aot_file_init(void)
             exit(EXIT_FAILURE);
         }
     }
+    if (option_aot_hot) {
+        size_t used = strlen(aot_file_path);
+        if (snprintf(aot_file_path + used, PATH_MAX - used, "hot/") >=
+            PATH_MAX - used) {
+            fprintf(stderr, "Hot AOT cache directory is too long\n");
+            exit(EXIT_FAILURE);
+        }
+    }
     aot_file_path[PATH_MAX - 1] = 0;
     if (option_aot_save) {
         for (int i = 0; i < strlen(aot_file_path); i++) {

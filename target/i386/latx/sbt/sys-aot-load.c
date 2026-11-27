@@ -3313,10 +3313,21 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
         }
     }
     lats_middle_cache.valid_checked = false;
-    bool owner_local_returns = !native_count && aot_paired_ordinary_tu(
-            file_tb_vector, tb_num_in_tu, curr_rel_table,
+    bool keep_local_members = false;
+#ifdef CONFIG_SOFTMMU
+    /* A hot user TU may enter through a missing key even when a different
+     * owner already published one of its other members. Keep both owners:
+     * the saved internal edges still need their own page-registered code. */
+    keep_local_members = !native_count &&
+        (flags & HF_CPL_MASK) == HF_CPL_MASK &&
+        (tu_head->tier_info & AOT_TU_TIER_MASK) == AOT_TU_TIER_HOT;
+#endif
+    if (!keep_local_members && !native_count) {
+        keep_local_members = aot_paired_ordinary_tu(file_tb_vector,
+            tb_num_in_tu, curr_rel_table,
             (const uint8_t *)(file_tb_vector + tb_num_in_tu), ir2_size);
-    if (existing_tu && !replace_plain && !owner_local_returns) {
+    }
+    if (existing_tu && !replace_plain && !keep_local_members) {
         return ret;
     }
 
@@ -3350,6 +3361,11 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
         tb->cs_base = cs_base;
 
         recover_tb_head(tb, &file_tb_vector[i]);
+#ifdef CONFIG_SOFTMMU
+        uint32_t tier = tu_head->tier_info & AOT_TU_TIER_MASK;
+        tb->tier_hot = tier == AOT_TU_TIER_HOT;
+        tb->tier_aot_cold = tier == AOT_TU_TIER_COLD;
+#endif
         tb->s_data->aot_native_call_entry = NULL;
         tb->s_data->aot_direct_native_entry = NULL;
         TB_TU_PAGES(tb) = tu_pages;
@@ -4145,7 +4161,7 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
 #endif
         TranslationBlock *linked = native_core ?
             aot_tb_replace_page(tb, conflicts[i]) :
-            aot_tb_link_page(tb, owner_local_returns);
+            aot_tb_link_page(tb, keep_local_members);
         loaded_count += linked == tb;
 #if DEBUG_AOT
         load_user_tb_count++;

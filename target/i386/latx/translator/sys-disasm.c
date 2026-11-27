@@ -401,6 +401,37 @@ static int __latxs_disasm_ont_ir1_directly(IR1_INST *pir1,
 #endif
 #define GET_PAGE(addr) ((addr) & TARGET_PAGE_MASK)
 
+/* The save worker supplies a checked RAM snapshot, including a separate
+ * host address for the second page. Limit lookahead to this member's bytes. */
+static size_t aot_read_member_bytes(const TranslationBlock *tb, ADDRX pc,
+                                    unsigned size, const uint8_t *page1,
+                                    uint8_t *bytes, size_t capacity)
+{
+    if (pc < tb->pc || pc - tb->pc >= size) {
+        return 0;
+    }
+    size_t count = MIN(capacity, size - (pc - tb->pc));
+    size_t offset = (tb->pc & ~TARGET_PAGE_MASK) + (pc - tb->pc);
+    size_t first = offset < TARGET_PAGE_SIZE ?
+                   MIN(count, TARGET_PAGE_SIZE - offset) : 0;
+
+    if (first) {
+        memcpy(bytes, (const uint8_t *)tb->hva + offset, first);
+    }
+    if (count > first) {
+        if (!page1) {
+            return first;
+        }
+        size_t second = offset + first - TARGET_PAGE_SIZE;
+        if (second >= TARGET_PAGE_SIZE ||
+            count - first > TARGET_PAGE_SIZE - second) {
+            return first;
+        }
+        memcpy(bytes + first, page1 + second, count - first);
+    }
+    return count;
+}
+
 bool inst_may_cross_page(ADDRX pc)
 {
     /* at most 15 bytes: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 */
@@ -424,40 +455,45 @@ bool inst_may_cross_page(ADDRX pc)
  */
 static inline ADDRX __latxs_disasm_one_ir1(IR1_INST *pir1, ADDRX pc,
         int ir1_info_index, bool decode_cross_page_first, int *end_disasm,
-        TranslationBlock *tb)
+        TranslationBlock *tb, unsigned aot_size, const uint8_t *aot_page1)
 {
     lsassert(pir1 != NULL);
 
-    /* File-backed translation must never fall through to guest page tables. */
-    if (aot_file_code_view) {
+    /* Neither offline source may fall through to live guest page tables. */
+    if (aot_file_code_view || aot_size) {
         uint8_t bytes[LATXS_X86_MAX_INSN_LENGTH] = { 0 };
         size_t available = 0;
         int error = 0;
         ADDRX next;
 
-        while (available < sizeof(bytes)) {
-            const uint8_t *page = aot_file_code_page(pc + available);
+        if (aot_size) {
+            available = aot_read_member_bytes(tb, pc, aot_size, aot_page1,
+                                              bytes, sizeof(bytes));
+        } else {
+            while (available < sizeof(bytes)) {
+                const uint8_t *page = aot_file_code_page(pc + available);
 
-            if (!page) {
-                break;
+                if (!page) {
+                    break;
+                }
+                bytes[available] = page[(pc + available) & ~TARGET_PAGE_MASK];
+                available++;
             }
-            bytes[available] = page[(pc + available) & ~TARGET_PAGE_MASK];
-            available++;
         }
         next = latxs_ir1_disasm(pir1, bytes, pc, &error, ir1_info_index);
         if (ir1_0fae_missing_modrm(bytes, available,
                                    lsenv->tr_data->sys.code64)) {
-            aot_file_code_view->failed = true;
             *end_disasm = 1;
-            return 0;
-        }
-        if (error) {
+        } else if (error) {
             __latxs_disasm_do_error_sys(pir1, bytes, pc, &next, end_disasm);
         }
         if (*end_disasm || !available ||
             latxs_ir1_inst_size(pir1) > available ||
+            (aot_size && (next <= pc || next - pc > available)) ||
             (error && pir1->flags != LATXS_IR1_FLAGS_GENNOP)) {
-            aot_file_code_view->failed = true;
+            if (aot_file_code_view) {
+                aot_file_code_view->failed = true;
+            }
             *end_disasm = 1;
             return 0;
         }
@@ -466,8 +502,11 @@ static inline ADDRX __latxs_disasm_one_ir1(IR1_INST *pir1, ADDRX pc,
                 *end_disasm = 1;
                 return 0;
             }
-            /* A file-view page address is a private key, never a RAM offset. */
-            tb_set_page_addr1(tb, GET_PAGE(next - 1));
+            if (aot_file_code_view) {
+                /* This private file key is never a RAM offset. The save
+                 * worker already installed the actual second RAM page. */
+                tb_set_page_addr1(tb, GET_PAGE(next - 1));
+            }
         }
         return next;
     }
@@ -580,7 +619,12 @@ static inline ADDRX __latxs_disasm_one_ir1(IR1_INST *pir1, ADDRX pc,
     return pc_next;
 }
 
-void latxs_tr_disasm(TranslationBlock *tb)
+static IR1_INST *latxs_get_ir1_list(TranslationBlock *tb, ADDRX pc,
+                                   int *p_ir1_num, unsigned aot_size,
+                                   const uint8_t *aot_page1);
+
+static void latxs_tr_disasm_code(TranslationBlock *tb, unsigned aot_size,
+                                const uint8_t *aot_page1)
 {
     ADDRX pc;
     if (in_aot_translate) {
@@ -592,7 +636,8 @@ void latxs_tr_disasm(TranslationBlock *tb)
     // ADDRX pc = (ADDRX)tb->pc;
 
     int ir1_num = 0;
-    IR1_INST *ir1_list = latxs_get_ir1_list(tb, pc, &ir1_num);
+    IR1_INST *ir1_list = latxs_get_ir1_list(tb, pc, &ir1_num,
+                                           aot_size, aot_page1);
 
     TRANSLATION_DATA *td = lsenv->tr_data;
 
@@ -625,12 +670,26 @@ void latxs_tr_disasm(TranslationBlock *tb)
     }
 }
 
+void latxs_tr_disasm(TranslationBlock *tb)
+{
+    latxs_tr_disasm_code(tb, 0, NULL);
+}
+
+void latxs_tr_disasm_aot_member(TranslationBlock *tb, unsigned size,
+                               const uint8_t *page1)
+{
+    g_assert(in_aot_translate && size && !aot_file_code_view);
+    latxs_tr_disasm_code(tb, size, page1);
+}
+
 #ifdef CONFIG_LATX_TU
 static __thread IR1_INST *latxs_ir1_list_rel;
 #else
 static __thread IR1_INST latxs_ir1_list [MAX_IR1_NUM_PER_TB] = {0};
 #endif
-inline IR1_INST *latxs_get_ir1_list(TranslationBlock *tb, ADDRX pc, int *p_ir1_num)
+static IR1_INST *latxs_get_ir1_list(TranslationBlock *tb, ADDRX pc,
+                                   int *p_ir1_num, unsigned aot_size,
+                                   const uint8_t *aot_page1)
 {
     lsassert(lsenv->cpu_state != NULL);
 
@@ -684,7 +743,8 @@ inline IR1_INST *latxs_get_ir1_list(TranslationBlock *tb, ADDRX pc, int *p_ir1_n
         }
 #endif
         pc = __latxs_disasm_one_ir1(pir1, pc, ir1_info_index,
-                                    decode_cross_page_first, &end_disasm, tb);
+                                    decode_cross_page_first, &end_disasm, tb,
+                                    aot_size, aot_page1);
 
         if (end_disasm) {
             if (td->is_tu_mode && td->deadlock_avoidance != 0) {
