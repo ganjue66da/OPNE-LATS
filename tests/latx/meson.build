@@ -62,7 +62,7 @@ hot_code = executable('test-latx-hot-code', files('../unit/test-latx-hot-code.c'
 test('test-latx-hot-code', hot_code, suite: ['unit', 'latx-hotness'], timeout: 30)
 
 # Execute the production tiering boundaries without starting a guest VM.
-foreach case : ['test-counter-dispatch',
+foreach case : ['test-cold-flags', 'test-counter-dispatch',
                 'test-tier-admission', 'test-run-spec', 'test-graph-frequency',
                 'test-live-successor', 'test-outline-check', 'test-outline-offset',
                 'test-hot-fallthrough', 'test-sampling-window', 'test-sampling-admission']

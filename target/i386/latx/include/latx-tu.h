@@ -108,7 +108,7 @@ typedef struct TUControl {
     /* force to do tb flush */
     int force_tb_flush;
     struct {
-        int ef_valid; /* 0 = invalid, 1 = next */
+        int ef_valid; /* 0 = invalid, 1 = NEXT, 2 = system cold TARGET */
         int ef_use_imm;
         IR2_OPCODE ef_opcode;
         IR2_OPND ef_opnd0;

@@ -2769,6 +2769,48 @@ void add_tu(IR2_OPCODE jcc_op, IR2_OPND cond0, IR2_OPND cond1, IR2_OPND target_l
     add_tu_profiler(tb);
 #endif
 
+#ifdef CONFIG_SOFTMMU
+    if (TU_EFLAG_OPT_VALID(tu_data) == 2) {
+        if (latxs_ir2_opnd_is_inv(&target_label_opnd)) {
+            TU_EFLAG_OPT_RESET(tu_data); /* TARGET cannot execute. */
+        } else if (latxs_ir2_opnd_is_inv(&cond0)) {
+            TU_EFLAG_OPT_GEN(tu_data); /* TARGET is unconditional. */
+        } else {
+            /* Test the condition before the cold recipe changes any flags.
+             * The hot NEXT branch skips both materialization and its exit. */
+            if (latxs_tr_generate_hot_conditional_exit(pir1, 1, jcc_op,
+                                                       cond0, cond1)) {
+                /* The saved recipe is emitted only on the taken cold edge. */
+                TU_EFLAG_OPT_RESET(tu_data);
+            } else {
+                IR2_OPND hot_next = latxs_ir2_opnd_new_label();
+                IR2_OPCODE inverse = bcc_opcode_convert(jcc_op);
+                if (!latxs_ir2_opnd_is_inv(&cond1)) {
+                    latxs_append_ir2_opnd3(inverse, &cond0, &cond1, &hot_next);
+                } else {
+                    latxs_append_ir2_opnd2(inverse, &cond0, &hot_next);
+                }
+                TU_EFLAG_OPT_GEN(tu_data);
+                latxs_tr_generate_exit_tb(pir1, 1);
+                latxs_append_ir2_opnd1(LISA_LABEL, &hot_next);
+            }
+            if ((option_int_opt == IRQ_CHECK_ASYNC_NOTIFY &&
+                 ir1_addr_next(pir1) <= ir1_addr(pir1)) ||
+                (!tucp_fast_tu_direct() &&
+                 get_page(next_tb->pc) != get_page(tb->pc))) {
+                latxs_tr_generate_exit_tb(pir1, 0);
+            } else {
+                if (!tb_is_adjacent(tb, next_tb)) {
+                    tb->s_data->tu_jmp[TU_TB_INDEX_NEXT] =
+                        get_current_inst_addr(tb) - (uintptr_t)tb->tc.ptr;
+                    tu_jcc_nop_gen(tb, 1, false);
+                }
+            }
+            return;
+        }
+    }
+#endif
+
     if (latxs_ir2_opnd_is_inv(&target_label_opnd)) {
         /* support instptn that never jmp to target */
         TU_EFLAG_OPT_GEN(tu_data);
