@@ -817,6 +817,8 @@ static const aot_rel *aot_ordinary_call_exit(const aot_block *block,
         option_int_opt != IRQ_CHECK_ASYNC_NOTIFY || !tucp_fast_direct_check() ||
         !tucp_generation_offset() || block->last_ir1_type != IR1_TYPE_CALL ||
         !block->inst_ptr_offset || block->size < 5 ||
+        (block->pc & TARGET_PAGE_MASK) !=
+            ((block->pc + block->size) & TARGET_PAGE_MASK) ||
         !(block->flags & HF_CS64_MASK) || block->cs_base ||
         (block->flags & HF_CPL_MASK) != HF_CPL_MASK || block->rel_start < 0 ||
         block->jmp_insn_offset[0] == TB_JMP_OFFSET_INVALID ||
