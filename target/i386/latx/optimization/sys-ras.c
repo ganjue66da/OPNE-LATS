@@ -851,6 +851,8 @@ void ras_tp_repair_call(TranslationBlock *source)
 {
     CPUState *cpu = env_cpu(lsenv->cpu_state);
     if ((tb_cflags(source) & CF_INVALID) ||
+        ((source->pc & TARGET_PAGE_MASK) !=
+         ((source->pc + source->size) & TARGET_PAGE_MASK)) ||
         latxs_ras_flag_is_set(source, MF_RAS_CLEAR_B0)) {
         return;
     }
@@ -861,7 +863,8 @@ void ras_tp_repair_call(TranslationBlock *source)
          latxs_hras_paired_return(source))) {
         TranslationBlock *next = source->s_data->next_tb[1];
         if (next && next->pc == source->pc + source->size &&
-            !(tb_cflags(next) & CF_INVALID)) {
+            !(tb_cflags(next) & CF_INVALID) &&
+            tu_jmp_cache_can_insert(cpu, next)) {
             target = next;
         }
     }
