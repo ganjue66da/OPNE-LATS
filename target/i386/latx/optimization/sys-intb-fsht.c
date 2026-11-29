@@ -76,7 +76,6 @@ static void gen_latxs_intb_fsht_lookup_legacy_body(void *code_ptr, int fid,
         mmuidx = MMU_USER_IDX;
     }
 #endif
-
     if (part != FSHT_CALL_MISS) {
     // 0.2 calculate hash for jmp cache
     // a1 = GPC
@@ -491,22 +490,35 @@ static void gen_latxs_intb_fsht_lookup_compact_body(void *code_ptr, int fid,
     // 0.2 calculate hash for jmp cache
     // a1 = GPC
     if (use_njc) {
-    if (!latxs_tr_gen_compact_njc_slot(&la_a1, &t1, &t2,
-            code_ptr ? option_table_addr : option_njc_layout)) {
-        latxs_out_jmp_cache_hash(&la_a1, &t1, &t2);
-        la_out2i(LISA_LD_D, &t1, &la_env,
-                lsenv_offset_of_latx_njc_cache_ptr(lsenv));
-        la_out2i(LISA_SLLI_D, &t2, &t2, 5);
-        la_out3(LISA_ADD_D, &t1, &t2, &t1);
-    }
-
-    if (!call_label || part == FSHT_CALL_NJC) {
-        la_out2_(lisa_mov, &la_ra, &t1);
-    }
-    la_out2i(LISA_LD_D, &cached, &t1, call_target ?
-             offsetof(LatxNJCEntry, call_tcptr) : offsetof(LatxNJCEntry, tcptr));
-    /* The NJC is per-CPU; its lookup does not need an acquire barrier. */
-    la_comment("load TB from jmp cache");
+        bool use_layout = code_ptr ? option_table_addr : option_njc_layout;
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+        /* The AOT loader checks the aligned layout flag and page hash. */
+        if (!code_ptr && part == FSHT_CALL_NJC && call_target && call_label &&
+            in_aot_translate && option_aot_save &&
+            aot_cross_page_tu_enabled() && option_table_addr &&
+            option_njc_source_jump &&
+            latx_jmp_cache_hash_mode() == LATX_JMP_CACHE_HASH_PAGE &&
+            latx_jmp_cache_bits() == TB_JMP_CACHE_BITS &&
+            (fshtflag & HF_CPL_MASK) == HF_CPL_MASK &&
+            (fshtflag & HF_CS64_MASK)) {
+            use_layout = true;
+        }
+#endif
+        if (!latxs_tr_gen_compact_njc_slot(&la_a1, &t1, &t2, use_layout)) {
+            latxs_out_jmp_cache_hash(&la_a1, &t1, &t2);
+            la_out2i(LISA_LD_D, &t1, &la_env,
+                    lsenv_offset_of_latx_njc_cache_ptr(lsenv));
+            la_out2i(LISA_SLLI_D, &t2, &t2, 5);
+            la_out3(LISA_ADD_D, &t1, &t2, &t1);
+        }
+        if (!call_label || part == FSHT_CALL_NJC) {
+            la_out2_(lisa_mov, &la_ra, &t1);
+        }
+        la_out2i(LISA_LD_D, &cached, &t1,
+                 call_target ? offsetof(LatxNJCEntry, call_tcptr) :
+                               offsetof(LatxNJCEntry, tcptr));
+        /* The NJC is per-CPU; its lookup needs no acquire barrier. */
+        la_comment("load TB from jmp cache");
     }
 
     la_out2i(LISA_LD_WU, &t4, &la_env, offsetof(CPUX86State, hflags));
