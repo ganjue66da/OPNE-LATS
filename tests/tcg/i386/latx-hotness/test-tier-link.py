@@ -10,7 +10,8 @@ import tempfile
 root = Path(__file__).resolve().parents[4]
 source = (root / 'target/i386/latx/translator/translate.c').read_text()
 start = source.index('static bool latxs_tucp_pages_cover(')
-end = source.index('\n#ifdef CONFIG_SOFTMMU\nstatic void __attribute__', start)
+link = source.index('static bool latxs_tucp_link_can_bypass_check(', start)
+end = source.index('\n}\n', link) + 2
 production = source[start:end]
 harness = r"""
 #include <assert.h>
