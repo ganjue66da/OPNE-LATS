@@ -3250,6 +3250,38 @@ static TranslationUnitPages *aot_build_tu_pages_desc(
     return desc;
 }
 
+/* The loader holds all dependency page locks and has not published the TU. */
+static void aot_link_tu_ras_tp(CPUState *cpu, TranslationBlock *tb,
+                              TranslationBlock **members, unsigned count,
+                              void *code, bool keep_local_members)
+{
+    vaddr return_pc = tb->pc + tb->size;
+    bool cross_page = (tb->pc ^ return_pc) & TARGET_PAGE_MASK;
+
+    if (cross_page) {
+        /* Preserve the cold fallback even if the link is later invalidated. */
+        aot_clear_cross_page_ras_call(tb, code);
+        /* HRAS requires full TU entry checks. Keep the return registered on
+         * its pages even if a different TB owns the canonical key. */
+        if (!option_tu_hras || !TB_TU_PAGES(tb) || !keep_local_members) {
+            return;
+        }
+    }
+    if ((cross_page || option_tu_hras == 2) && latxs_hras_paired_return(tb)) {
+        latxs_ras_tp_link_initial(cpu, tb, tb->s_data->next_tb[1]);
+        return;
+    }
+    if (cross_page) {
+        return;
+    }
+    for (unsigned i = 0; i < count; i++) {
+        if (members[i]->pc == return_pc) {
+            latxs_ras_tp_link_initial(cpu, tb, members[i]);
+            break;
+        }
+    }
+}
+
 TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
         uint64_t cs_base, uint32_t flags, int cflags,
         vaddr hva, uint64_t file_disp, vaddr anchor_page, ENV *lsenv,
@@ -4201,24 +4233,8 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
         tb = curr_tb_vector[i];
         if (option_soft_ras && tb->inst_ptr_offset) {
             if (option_rastoptp) {
-                /* All member addresses are final, none published yet. */
-                if ((tb->pc ^ (tb->pc + tb->size)) & TARGET_PAGE_MASK) {
-                    aot_clear_cross_page_ras_call(tb, gen_code_buf);
-                }
-                if (option_tu_hras == 2 && latxs_hras_paired_return(tb)) {
-                    latxs_ras_tp_link_initial(cpu, tb, tb->s_data->next_tb[1]);
-                    continue;
-                }
-                uint64_t return_pc = tb->pc + tb->size;
-                for (int j = 0; j < tu_head->tb_count; ++j) {
-                    TranslationBlock *next = curr_tb_vector[j];
-                    if (next->pc == return_pc &&
-                        (tb->pc & TARGET_PAGE_MASK) ==
-                        (return_pc & TARGET_PAGE_MASK)) {
-                        latxs_ras_tp_link_initial(cpu, tb, next);
-                        break;
-                    }
-                }
+                aot_link_tu_ras_tp(cpu, tb, curr_tb_vector, tu_head->tb_count,
+                                   gen_code_buf, keep_local_members);
                 continue;
             }
             if (i + 1 == tu_head->tb_count) {
