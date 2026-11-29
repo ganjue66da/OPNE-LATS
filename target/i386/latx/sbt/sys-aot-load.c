@@ -2992,6 +2992,23 @@ static bool aot_tu_dependency_matches(const void *host_page,
     return false;
 }
 
+/* The caller holds the write-protected page's lock. Reuse a proof only for
+ * exactly the requested file record; a different TU may expect other bytes
+ * at the same guest physical address. */
+static bool aot_tu_source_matches(const page_head *saved,
+        const void *host_page, tb_page_addr_t phys_page)
+{
+    AOTTUPageCache cache;
+    uint64_t offset = (uintptr_t)saved - (uintptr_t)in_tb_ptr;
+
+    if (get_page_aot_tu_cache(phys_page, &cache) &&
+        cache.file_generation == aot_file_generation &&
+        cache.file_offset == offset) {
+        return true;
+    }
+    return memcmp(host_page, saved + 1, TARGET_PAGE_SIZE) == 0;
+}
+
 typedef struct AOTTUFilePages {
     const page_head *anchor;
     const page_head *member;
@@ -3095,12 +3112,10 @@ static bool aot_lock_tu_dependencies(CPUState *cpu, vaddr anchor_page,
             const page_head *saved = !delta ? file_pages->anchor :
                 delta == file_pages->member_delta ? file_pages->member : NULL;
 
-            if (saved ? memcmp(host_page, saved + 1, TARGET_PAGE_SIZE) != 0 :
+            if (saved ? !aot_tu_source_matches(saved, host_page, deps[i].pp) :
                         !aot_tu_dependency_matches(host_page, tu_head, delta)) {
-                /*
-                 * Stable mapping but wrong content: this candidate cannot
-                 * be used. Do not repeat identical checks eight times.
-                 */
+                /* Stable mapping but wrong content. Trying again cannot
+                 * make this candidate valid. */
                 for (int j = phys_num - 1; j >= 0; j--) {
                     tb_unlock_page0(phys_pages[j]);
                 }
