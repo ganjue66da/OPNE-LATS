@@ -2586,13 +2586,21 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             tb = cpu_tb_lookup(cpu, pc, cs_base, &flags, cflags);
 
             bool retry_aot = tb == NULL;
-#ifdef CONFIG_LATX_TU
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+            bool aot_lookup_attempted = false;
             bool hot_aot_lookup = (flags & HF_CPL_MASK) == HF_CPL_MASK &&
                                      aot_hot_tu_lookup_enabled();
             retry_aot |= latx_aot_retry_live_tu(tb, flags);
-            retry_aot &= !hot_aot_lookup;
+            bool first_aot = retry_aot &&
+                (!hot_aot_lookup ||
+                 (aot_hot_first_lookup_enabled && aot_user_file_loaded()));
+#else
+            const bool first_aot = retry_aot;
 #endif
-            if (retry_aot && !(flags & HF_FORCE_TB_MODE)) {
+            if (first_aot && !(flags & HF_FORCE_TB_MODE)) {
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+                aot_lookup_attempted = true;
+#endif
                 TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
                                                     flags, cflags, lsenv);
                 if (loaded && loaded->pc == pc &&
@@ -2623,7 +2631,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                                         &recipe)) {
                         tb = tu_gen_code_hot(cpu, pc, cs_base, flags, cflags,
                                              &recipe);
-                    } else if (hot_aot_lookup && latxs_hot_aot_begin(cpu)) {
+                    } else if (hot_aot_lookup && !aot_lookup_attempted &&
+                               latxs_hot_aot_begin(cpu)) {
                         TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
                                                    flags, cflags, lsenv);
                         if (loaded && loaded->pc == pc &&

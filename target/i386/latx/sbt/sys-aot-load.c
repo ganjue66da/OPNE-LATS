@@ -969,6 +969,7 @@ static const char *aot_perf_scenario_id = "unknown";
 static const char *aot_perf_mode = "unknown";
 static int aot_perf_repeat_index;
 static AotPerfCounters aot_perf_counters;
+bool aot_hot_first_lookup_enabled = true;
 
 static __thread tb_page_addr_t *aot_tu_locked_pages;
 static __thread tb_page_addr_t aot_tu_inline_locks[AOT_TU_MAX_PAGES];
@@ -1191,12 +1192,15 @@ static void aot_perf_emit_event_begin(const char *event)
 void aot_perf_init_from_env(void)
 {
     const char *enabled;
+    const char *first_lookup;
 
     if (aot_perf_initialized) {
         return;
     }
 
     enabled = getenv("LATS_AOT_PERF");
+    first_lookup = getenv("LATS_AOT_FIRST_LOOKUP");
+    aot_hot_first_lookup_enabled = !first_lookup || strcmp(first_lookup, "0");
     aot_perf_enabled_flag = enabled && enabled[0] == '1';
     aot_perf_run_id = aot_perf_env_or_unknown("LATS_AOT_PERF_RUN_ID");
     aot_perf_scenario_id =
@@ -4666,6 +4670,11 @@ bool aot_user_can_replace_live_tb(void)
     const AOTPublishedFile *file = qatomic_rcu_read(&user_aot_file);
 
     return file && file->has_native_core;
+}
+
+bool aot_user_file_loaded(void)
+{
+    return qatomic_rcu_read(&user_aot_file) != NULL;
 }
 
 static bool aot_load_select_index(uint32_t flags,
