@@ -546,8 +546,14 @@ void latxs_hot_init(CPUState *cpu)
         if (p->select_interval_ns < LATX_HOT_SAMPLE_NS) {
             p->select_interval_ns = LATX_HOT_SAMPLE_NS;
         }
-        p->compute_samples = option_tiered ?
-            hot_option("LATS_HOT_STATIC_SAMPLES", 0, 512) : 0;
+        /* A Quicktrans sample identifies an address space with sustained
+         * execution. Keep the fast path for startup, but give later misses
+         * in that address space normal TU discovery and native returns.
+         * A zero promotion budget still requests TB-only execution. */
+        p->compute_samples = option_tiered && p->policy.budget_ns ?
+            hot_option("LATS_HOT_STATIC_SAMPLES",
+                       option_rastoptp ? HOT_COMPUTE_DEFAULT_SAMPLES : 0,
+                       512) : 0;
         p->start_ns = p->last_select_ns =
             qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         if (aot_hot_tu_lookup_enabled()) {
