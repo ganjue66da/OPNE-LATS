@@ -51,7 +51,7 @@ int main(void)
 {
     int positions[8] = {0};
     Side side;
-    TranslationBlock tb;
+    static TranslationBlock tb;
     td.curr_tb = &tb;
     for (unsigned which = 0; which < 2; which++) {
         for (unsigned bytes = 65520; bytes < 65540; bytes += 4) {
