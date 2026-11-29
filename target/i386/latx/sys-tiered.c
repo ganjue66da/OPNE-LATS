@@ -486,11 +486,25 @@ static void tier_admit_batch(const HotBatch *result, uint64_t now)
                     a.members[j].next_pc[1] = live[j]->pc + live[j]->size;
                 }
                 if (b->optimized) {
+                    const TranslationBlock *source = live[j];
+                    bool split = source->s_data->last_ir1_type == IR1_TYPE_SPLITED;
+
                     for (unsigned k = 0; k < 2; k++) {
-                        TranslationBlock *member = live[j]->s_data->next_tb[k];
+                        TranslationBlock *member = source->s_data->next_tb[k];
                         bool included = !member;
+
                         for (unsigned m = 0; member && m < c->count; m++) {
-                            included |= blocks[m].key.token == (uintptr_t)member;
+                            if (blocks[m].key.token != (uintptr_t)member) {
+                                continue;
+                            }
+                            included = true;
+                            /* The live links are in owner order. Retain the
+                             * boundary only with its actual old successor. */
+                            if (split && member->pc == source->pc + source->size &&
+                                tb_tu_identity(source) == tb_tu_identity(member)) {
+                                a.members[j].split_next = m + 1;
+                            }
+                            break;
                         }
                         valid &= included;
                     }

@@ -594,6 +594,36 @@ static bool tu_split_tb(TranslationBlock *pre_tb, TranslationBlock *tb)
     return spilt_success;
 }
 
+/* A split prefix originally overlapped the member it falls through to.
+ * Re-decoding only the prefix stops at the instruction limit instead. The
+ * caller has verified both members' shapes and that they are adjacent in
+ * the rebuilt TU. Only restore an ordinary same-page fallthrough; leave
+ * real exits and page boundaries to the normal end-of-block logic. */
+static void tu_restore_split_prefix(TranslationBlock *tb,
+                                    const TranslationBlock *successor)
+{
+    struct separated_data *data = tb->s_data;
+
+    if (data->last_ir1_type != IR1_TYPE_NORMAL || data->sys_eob_ir1_index >= 0 ||
+        data->tb_too_large_ir1_index != tb->icount - 1 ||
+        successor->pc != tb->pc + tb->size ||
+        data->x86_next_pc != successor->pc ||
+        data->next_tb[TU_TB_INDEX_NEXT] != successor ||
+        tb_page_addr1(tb) != -1 || get_page(tb->pc) != get_page(successor->pc) ||
+        get_page(tb_page_addr0(tb)) != get_page(tb_page_addr0(successor)) ||
+        successor->cs_base != tb->cs_base || successor->flags != tb->flags ||
+        successor->cflags != tb->cflags) {
+        return;
+    }
+
+    data->next_tb[TU_TB_INDEX_NEXT] = NULL;
+    data->next_tb[TU_TB_INDEX_TARGET] = NULL;
+    data->tu_jmp[TU_TB_INDEX_TARGET] = TB_JMP_RESET_OFFSET_INVALID;
+    data->tu_jmp[TU_TB_INDEX_NEXT] = TB_JMP_RESET_OFFSET_INVALID;
+    data->last_ir1_type = IR1_TYPE_SPLITED;
+    data->tb_too_large_ir1_index = -1;
+}
+
 static bool page_valid(CPUState *cpu, uint64_t vp)
 {
     return get_page_addr_code_noexit(cpu->env_ptr, vp) != -1;
@@ -2387,6 +2417,31 @@ void tu_generation_reset_ids(void)
 }
 
 #ifdef CONFIG_SOFTMMU
+static void tu_restore_hot_splits(const LatxsHotRecipe *hot)
+{
+    for (unsigned i = 0; i < hot->count; i++) {
+        const LatxsHotMember *m = &hot->members[i];
+        TranslationBlock *tb, *next;
+        const LatxsHotMember *n;
+
+        if (!m->split_next || m->split_next > hot->count) {
+            continue;
+        }
+        n = &hot->members[m->split_next - 1];
+        tb = tu_tree_lookup(m->pc);
+        next = tu_tree_lookup(n->pc);
+        /* The decode already checked code and page mappings. The overlap
+         * pass can change a block again, so recheck the final members. */
+        if (tb && next && tb->size == m->size && tb->icount == m->icount &&
+            next->size == n->size && next->icount == n->icount &&
+            tb->s_data->tu_tb_mode != TU_TB_MODE_SWITCH_TO_TB &&
+            next->s_data->tu_tb_mode != TU_TB_MODE_SWITCH_TO_TB &&
+            tb_is_adjacent(tb, next)) {
+            tu_restore_split_prefix(tb, next);
+        }
+    }
+}
+
 static TranslationBlock *tb_explore_members(CPUState *cpu, target_ulong pc,
         target_ulong cs_base, uint32_t flags, int cflags,
         const LatxsHotRecipe *hot, int *result)
@@ -2479,6 +2534,7 @@ static TranslationBlock *tb_explore_members(CPUState *cpu, target_ulong pc,
 #ifndef CONFIG_LATX_PROFILER
     solve_tb_overlap(tu_data->tb_num, tu_data->tb_list, get_max_insns(cflags));
 #endif
+    tu_restore_hot_splits(hot);
     tu_optimize_ir1(cpu, tu_data->tb_list, tu_data->tb_num,
                    cs_base, flags, cflags);
     return entry;
@@ -5350,43 +5406,21 @@ static TranslationBlock *aot_exact_successor(TranslationBlock **members,
     return id < 0 ? NULL : members[id];
 }
 
-/* A live TU may split a member when another member starts inside its decoded
- * range. Re-decoding from the recorded boundary loses the split marker that
- * lets the TU optimizer remove inherited flags. Restore the marker recorded
- * in this owner only after a fresh decode reaches a same-page fallthrough
- * at the saved split. A real system exit must retain its end marker. */
 static void aot_exact_restore_split_prefix(TranslationBlock **members,
         TranslationBlock **templates, int index)
 {
-    TranslationBlock *source = templates[index];
-    TranslationBlock *source_next = templates[index + 1];
+    const TranslationBlock *source = templates[index];
+    const TranslationBlock *source_next = templates[index + 1];
     TranslationBlock *tb = members[index];
     TranslationBlock *successor = members[index + 1];
-    struct separated_data *data = tb->s_data;
 
-    if (source->s_data->last_ir1_type != IR1_TYPE_SPLITED ||
-        data->last_ir1_type != IR1_TYPE_NORMAL || data->sys_eob_ir1_index >= 0 ||
-        data->tb_too_large_ir1_index != tb->icount - 1 ||
-        source->pc != tb->pc || source->size != tb->size ||
-        source->icount != tb->icount || source_next->pc != successor->pc ||
-        source_next->size != successor->size ||
-        source_next->icount != successor->icount ||
-        successor->pc != tb->pc + tb->size ||
-        data->x86_next_pc != successor->pc ||
-        data->next_tb[TU_TB_INDEX_NEXT] != successor ||
-        tb_page_addr1(tb) != -1 || get_page(tb->pc) != get_page(successor->pc) ||
-        get_page(tb_page_addr0(tb)) != get_page(tb_page_addr0(successor)) ||
-        successor->cs_base != tb->cs_base || successor->flags != tb->flags ||
-        successor->cflags != tb->cflags) {
-        return;
+    if (source->s_data->last_ir1_type == IR1_TYPE_SPLITED &&
+        source->pc == tb->pc && source->size == tb->size &&
+        source->icount == tb->icount && source_next->pc == successor->pc &&
+        source_next->size == successor->size &&
+        source_next->icount == successor->icount) {
+        tu_restore_split_prefix(tb, successor);
     }
-
-    data->next_tb[TU_TB_INDEX_NEXT] = NULL;
-    data->next_tb[TU_TB_INDEX_TARGET] = NULL;
-    data->tu_jmp[TU_TB_INDEX_TARGET] = TB_JMP_RESET_OFFSET_INVALID;
-    data->tu_jmp[TU_TB_INDEX_NEXT] = TB_JMP_RESET_OFFSET_INVALID;
-    data->last_ir1_type = IR1_TYPE_SPLITED;
-    data->tb_too_large_ir1_index = -1;
 }
 
 static bool ts_tb_explore_exact(CPUState *cpu,

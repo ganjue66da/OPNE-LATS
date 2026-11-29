@@ -8,6 +8,8 @@ typedef struct LatxsHotMember {
     uint64_t pc, phys_pc, phys_page1, code_hash;
     uint64_t next_pc[2];
     uint16_t size, icount;
+    /* Recipe index + 1 of the old split prefix's successor, or zero. */
+    uint16_t split_next;
     uint32_t executions;
     bool owner_local;
 } LatxsHotMember;

@@ -55,7 +55,8 @@ _Static_assert(sizeof(HotBatchCandidate) % _Alignof(LatxHotBlock) == 0,
 typedef uint64_t vaddr;
 typedef struct TranslationBlock TranslationBlock;
 typedef struct { const void *native; } TestPages;
-typedef struct { TranslationBlock *next_tb[2]; } Side;
+typedef struct { TranslationBlock *next_tb[2]; int last_ir1_type; } Side;
+#define IR1_TYPE_SPLITED 9
 #define IS_AOT_TB 1u
 #define IS_TU_TB 2u
 struct TranslationBlock {
@@ -306,6 +307,32 @@ int main(void)
     admit();
     assert(tier_stats.stale==2 && !invalidated && !admission_count);
     assert(!compile_account.spent_ns);
+    /* The recipe must name the exact live successor of the old split.
+     * The order in which the sampler found the members is arbitrary. */
+    for (unsigned same_owner = 0; same_owner <= 1; same_owner++) {
+        reset();
+        Side next_side = { .next_tb = { &tb, NULL } };
+        tb.bool_flags = IS_TU_TB;
+        tb.tier_hot = true;
+        tb.owner = 1;
+        tb2 = tb;
+        tb2.owner = same_owner ? tb.owner : 2;
+        tb2.pc += tb.size;
+        tb2.s_data = &next_side;
+        side.next_tb[1] = &tb2;
+        side.last_ir1_type = IR1_TYPE_SPLITED;
+        candidates[0].count = 2;
+        candidates[0].blocks[1] = candidates[0].blocks[0];
+        candidates[0].blocks[0].pc = tb2.pc;
+        candidates[0].blocks[0].key.token = (uintptr_t)&tb2;
+        candidates[0].blocks[1].key.token = (uintptr_t)&tb;
+        candidates[0].blocks[0].optimized = true;
+        candidates[0].blocks[1].optimized = true;
+        admit();
+        assert(admission_count == 1 && invalidated == 2);
+        assert(admissions[0].members[0].split_next == 0);
+        assert(admissions[0].members[1].split_next == same_owner);
+    }
     reset(); option_tiered=false; compile_budget=0; admit();
     assert(tb.tier_hot && !invalidated && !admission_count);
     assert(!compile_account.spent_ns);
