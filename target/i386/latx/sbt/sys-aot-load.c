@@ -385,6 +385,33 @@ static bool aot_native_indirect_resolver(uint32_t *stub, uint32_t *slot,
 }
 #endif
 
+/* A cross-page return can never pass ras_tp_repair_call(). Replace the
+ * helper call in the unpublished code with its only effect for this case:
+ * clear the prediction stack, then take the original branch back to CALL.
+ * Keep the push site and the last cold instruction for HRAS recognition
+ * and the normal RAS and native-link invalidation paths. */
+static void aot_clear_cross_page_ras_call(const TranslationBlock *tb,
+                                         void *code)
+{
+    enum {
+        top = offsetof(CPUX86State, ras_tp.top),
+        reset = offsetof(CPUX86State, ras_tp.reset_pending),
+    };
+    uint32_t *cold = (void *)((uint8_t *)code + LATXS_RAS_TP_COLD_OFFSET(tb));
+
+    QEMU_BUILD_BUG_ON(LATX_RAS_TP_CALL_COLD_INSNS != 5);
+    QEMU_BUILD_BUG_ON(((top | reset) & 3) || top > 32764 || reset > 32764);
+    if (tb->misc_flags & MF_RAS_CLEAR_B0) {
+        return;
+    }
+
+    cold[0] = 0x02c00002U;                    /* addi.d tp, zero, 0 */
+    cold[1] = 0x250002e0U | ((top / 4) << 10);  /* stptr.w zero, env, top */
+    cold[2] = 0x250002e0U | ((reset / 4) << 10); /* stptr.w zero, env, reset */
+    cold[3] = 0x03400000U;                    /* nop; next word is the exit */
+    flush_idcache_range((uintptr_t)cold, (uintptr_t)cold, 4 * sizeof(*cold));
+}
+
 static bool aot_paired_call_push(const aot_block *block,
         const uint8_t *code, uint64_t code_size)
 {
@@ -4175,6 +4202,9 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
         if (option_soft_ras && tb->inst_ptr_offset) {
             if (option_rastoptp) {
                 /* All member addresses are final, none published yet. */
+                if ((tb->pc ^ (tb->pc + tb->size)) & TARGET_PAGE_MASK) {
+                    aot_clear_cross_page_ras_call(tb, gen_code_buf);
+                }
                 if (option_tu_hras == 2 && latxs_hras_paired_return(tb)) {
                     latxs_ras_tp_link_initial(cpu, tb, tb->s_data->next_tb[1]);
                     continue;
