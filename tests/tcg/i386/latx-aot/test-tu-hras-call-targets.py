@@ -57,10 +57,12 @@ typedef struct TranslationUnitPages {
     unsigned id;
     struct { uint64_t vp_phys_hi, mix; } pages[17];
 } TranslationUnitPages;
+typedef uint64_t tb_page_addr_t;
 typedef struct TranslationBlock {
     uintptr_t pc, cs_base;
+    tb_page_addr_t page1;
     unsigned flags, cflags, bool_flags, mtcc, label_pos_nocheck, identity;
-    bool is_tu;
+    bool is_tu, tier_hot;
     struct { void *ptr; } tc;
     TranslationUnitPages *pages;
 } TranslationBlock;
@@ -71,6 +73,7 @@ typedef struct ExitTBContext {
     bool allow_tb_link;
 } ExitTBContext;
 static bool direct_check = true, adjacent = true;
+static bool option_tiered;
 static int option_int_opt;
 static bool tu_direct = true;
 static bool latxs_hras_aot_translate(void) { return false; }
@@ -88,6 +91,8 @@ static void error_report(const char *fmt, ...) { (void)fmt; }
 #define TB_TU_PAGES(t) ((t)->pages)
 #define tb_tu_identity(t) ((t)->identity)
 #define tb_cflags(t) ((t)->cflags)
+#define tb_page_addr1(t) ((t)->page1)
+#define qatomic_read(p) (*(p))
 #define get_mask_from_miscflags(t,m,s) ((t)->mtcc)
 #define get_current_inst_addr(t) current_site
 #define env_cpu(e) (e)
