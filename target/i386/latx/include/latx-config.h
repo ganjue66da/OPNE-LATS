@@ -39,6 +39,10 @@ void latxs_lsenv_switch(CPUArchState *env);
 /* For Functions defined in latx and used outside */
 //int target_latxs_static_codes(void *code_ptr);
 #include "latx-sys-static-codes-func.h"
+#ifdef CONFIG_LATX_QUICKTRANS
+/* Quicktrans selected the native emitter before writing any code. */
+#define LATXS_QT_NATIVE_RAS (-5)
+#endif
 int target_latxs_host(CPUState *cpu, TranslationBlock *tb,
         int max_insns, void *code_highwater, int *search_size,
         void *host_pc);

@@ -281,7 +281,8 @@ static bool system_qt_eligible(const TranslationBlock *tb, CPUX86State *env)
      * runtime miss may take the Quicktrans path. */
     return system_qt_enabled && !in_aot_translate &&
            (tb->flags & HF_CPL_MASK) == HF_CPL_MASK && can_do_hamt(env) &&
-           !(env->features[FEAT_1_ECX] & CPUID_EXT_AVX) && !option_rastoptp &&
+           !(env->features[FEAT_1_ECX] & CPUID_EXT_AVX) &&
+           (!option_rastoptp || option_tiered) &&
            !(tb_cflags(tb) & (CF_PCREL | CF_USE_ICOUNT));
 }
 #endif
@@ -341,16 +342,21 @@ int target_latxs_host(CPUState *cpu, TranslationBlock *tb,
         if (td->deadlock_avoidance) {
             return td->deadlock_avoidance;
         }
-        if (system_qt_strict) {
+        /* The native emitter owns fast RAS operations and changes of
+         * return lookup context. A selected native TB is not a QT failure. */
+        if (bytes != LATXS_QT_NATIVE_RAS) {
+            if (system_qt_strict) {
+                quicktrans_stats_record(system_qt_stats,
+                                        QUICKTRANS_STATS_OUTCOME_FAILED,
+                                        detail);
+                error_report("Quicktrans miss at guest PC 0x%" PRIx64,
+                             (uint64_t)tb->pc);
+                system_qt_report();
+                abort();
+            }
             quicktrans_stats_record(system_qt_stats,
-                                    QUICKTRANS_STATS_OUTCOME_FAILED, detail);
-            error_report("Quicktrans miss at guest PC 0x%" PRIx64,
-                         (uint64_t)tb->pc);
-            system_qt_report();
-            abort();
+                                    QUICKTRANS_STATS_OUTCOME_FALLBACK, detail);
         }
-        quicktrans_stats_record(system_qt_stats,
-                                QUICKTRANS_STATS_OUTCOME_FALLBACK, detail);
         latxs_tr_sys_init(tb, max_insns, code_highwater, host_pc);
         td->is_tu_mode = 0;
         tb->icount = 0;

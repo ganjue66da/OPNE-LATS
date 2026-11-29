@@ -356,8 +356,8 @@ def main():
     args.reload |= args.layout_reload or args.native_reload
     if args.no_aot_load and (read_only or args.reload or args.aot == 'off'):
         parser.error('--no-aot-load needs a recording run')
-    if args.quicktrans and args.ras:
-        parser.error('Quicktrans does not support the TP-based RAS mode')
+    if args.quicktrans and args.ras and args.mode != 'tiered':
+        parser.error('Quicktrans with TP-based RAS requires tiered mode')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     module = importlib.util.spec_from_file_location(

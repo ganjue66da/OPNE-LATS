@@ -120,6 +120,12 @@ static void call_loop(void)
         a[i] = loop[i];
     }
     branch32(a + 8, b);
+#ifdef HOTNESS_RAS_HELPER_FIXTURE
+    /* A helper-bearing TB ends before RET so the strict Quicktrans backend
+     * can execute PUSHFQ/POPFQ inside a live native CALL/RET pair. */
+    b[0] = 0x9c; b[1] = 0x9d; b[2] = 0xeb; b[3] = 12;
+    b += 16;
+#endif
     b[0] = 0x83; b[1] = 0xc0; b[2] = 1; b[3] = 0xc3;
     if (syscall6(10, (long)a, 8192, 5, 0, 0, 0)) {
         finish(0);
