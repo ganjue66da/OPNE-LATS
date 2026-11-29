@@ -2622,10 +2622,24 @@ static bool latxs_tr_exit_tb_outline_irq(const ExitTBContext *ctx)
     TranslationBlock *tb = ctx->curr_tb;
     unsigned mask = ctx->branch_opcode == X86_INS_JMP ? 1 : 2;
 
-    return (option_irq_outline & mask) && option_tu_hras == 2 &&
-           !in_aot_translate && !option_aot_save &&
-           (tb->flags & HF_CS64_MASK) && !tb->cs_base &&
-           (tb->flags & HF_CPL_MASK) == HF_CPL_MASK;
+    if (option_tu_hras != 2 || !(tb->flags & HF_CS64_MASK) || tb->cs_base ||
+        (tb->flags & HF_CPL_MASK) != HF_CPL_MASK) {
+        return false;
+    }
+    if (!in_aot_translate) {
+        return !option_aot_save && (option_irq_outline & mask);
+    }
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+    /* The read-side option is disabled during AOT recording and save. */
+
+    return option_aot_save && aot_cross_page_tu_enabled() &&
+           option_arch_opt && option_int_opt == IRQ_CHECK_BLOCK_END &&
+           ctx->branch_opcode == X86_INS_CALL && ctx->target_is_indirect &&
+           ctx->tr_ctx->hras_indirect_call.valid &&
+           !ctx->tr_ctx->hras_long_checks && latxs_tu_full_tier(tb);
+#else
+    return false;
+#endif
 }
 
 static void latxs_tr_exit_tb_emit_indirect_interrupt(const ExitTBContext *ctx,
@@ -3259,6 +3273,12 @@ void latxs_tr_gen_tu_cold_exits(uint32_t tb_num_in_tu,
         td->ir1_inst_array = tb->s_data->ir1;
         td->ignore_eip_update = tb->s_data->ignore_eip_update;
         td->sys.code64 = (tb->flags >> HF_CS64_SHIFT) & 1;
+        int main_start = 0, main_end = 0;
+        bool aot_outline = in_aot_translate && indirect_calls[i].irq_deferred;
+
+        if (aot_outline) {
+            tu_call_cold_reloc_begin(tb, &main_start, &main_end);
+        }
         if (indirect_calls[i].irq_deferred) {
             HrasIndirectCallLabels labels = indirect_calls[i];
             la_label(labels.irq);
@@ -3270,6 +3290,9 @@ void latxs_tr_gen_tu_cold_exits(uint32_t tb_num_in_tu,
             gen_latxs_intb_fsht_call_miss_saved(labels.fsht_id,
                 labels.fsht_fast, &labels.fsht,
                 &labels.miss, &labels.call, labels.fsht_scratch);
+        }
+        if (aot_outline) {
+            tu_call_cold_reloc_end(tb, main_start, main_end);
         }
         if (indirect_calls[i].valid) {
             latxs_tr_gen_indirect_call_cold(indirect_calls[i]);

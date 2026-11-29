@@ -3328,11 +3328,13 @@ static void fix_jmp_insn_offset(int *label_pos, int split_ir2_num)
     return;
 }
 
-static bool tu_hras_njc_branches_fit(const int *label_pos)
+static bool tu_hras_njc_branches_fit(const int *label_pos,
+                                    bool aot_call_outline)
 {
     TRANSLATION_DATA *td = lsenv->tr_data;
+    bool check_irq = option_irq_outline || td->irq_backedge_short ||
+                     aot_call_outline;
     int position = 0;
-
     for (int i = 0; i < td->ir2_cur_nr; i++) {
         IR2_INST *inst = ir2_get(i);
         IR2_OPCODE opcode = ir2_opcode(inst);
@@ -3341,9 +3343,10 @@ static bool tu_hras_njc_branches_fit(const int *label_pos)
             opcode == LISA_TU_SPLIT || opcode == LISA_PROFILE) {
             continue;
         }
-        if (opcode == LISA_BEQ || opcode == LISA_BNE ||
-            ((option_irq_outline || td->irq_backedge_short) &&
-             (opcode == LISA_BLT || opcode == LISA_BGE))) {
+        bool zero_branch = aot_call_outline &&
+                           (opcode == LISA_BEQZ || opcode == LISA_BNEZ);
+        if (opcode == LISA_BEQ || opcode == LISA_BNE || zero_branch ||
+            (check_irq && (opcode == LISA_BLT || opcode == LISA_BGE))) {
             IR2_OPND *label = latxs_ir2_branch_get_label(inst);
 
             if (label && latxs_ir2_opnd_is_label(label)) {
@@ -3351,7 +3354,9 @@ static bool tu_hras_njc_branches_fit(const int *label_pos)
                 g_assert(id > 0 && id <= td->label_num);
                 if (label_pos[id] >= 0) {
                     int64_t distance = (int64_t)label_pos[id] - position;
-                    if (distance < -32768 || distance > 32767) {
+                    int limit = zero_branch ? (1 << 20) : (1 << 15);
+
+                    if (distance < -limit || distance >= limit) {
                         return false;
                     }
                 }
@@ -3533,7 +3538,7 @@ bool latxs_gpr_highbits_filter(IR2_INST *ir2)
 
 static int latxs_label_dispose_in_tu(TranslationBlock **tb_list,
         const RasTPCallLabels *ras_calls, void *const *direct_calls,
-        bool has_inline_hras_call, int body_end_label)
+        bool has_inline_hras_call, bool aot_call_outline, int body_end_label)
 {
 #ifdef CONFIG_LATX_PROFILER
     int profile_addr_diff = 0;
@@ -3618,7 +3623,8 @@ static int latxs_label_dispose_in_tu(TranslationBlock **tb_list,
         }
         return TU_ASSEMBLE_RETRY_HRAS_LONG_CHECK;
     }
-    if (td->irq_backedge_short && !tu_hras_njc_branches_fit(label_pos)) {
+    if (td->irq_backedge_short &&
+        !tu_hras_njc_branches_fit(label_pos, aot_call_outline)) {
         g_assert(!td->hras_long_checks);
         if (use_malloc) {
             free(label_pos);
@@ -3628,10 +3634,15 @@ static int latxs_label_dispose_in_tu(TranslationBlock **tb_list,
     }
     if (((option_tu_hras && intb_njc_inline_enabled()) ||
          has_inline_hras_call) &&
-        !tu_hras_njc_branches_fit(label_pos)) {
+        !tu_hras_njc_branches_fit(label_pos, aot_call_outline)) {
         if (use_malloc) {
             free(label_pos);
             free(label_pos_id);
+        }
+        /* Retry with the nearby CALL slow paths before discarding the TU. */
+        if (aot_call_outline) {
+            g_assert(!td->hras_long_checks);
+            return TU_ASSEMBLE_RETRY_HRAS_LONG_CHECK;
         }
         return TU_ASSEMBLE_ERR_HRAS_NJC_RANGE;
     }
@@ -3896,11 +3907,12 @@ int latxs_tr_ir2_emit_in_tu(TranslationBlock **tb_list, TRANSLATION_DATA *td,
 
 static inline int latxs_tr_ir2_assemble_in_tu(TranslationBlock **tb_list,
         const RasTPCallLabels *ras_calls, void *const *direct_calls,
-        bool has_inline_hras_call, int body_end_label)
+        bool has_inline_hras_call, bool aot_call_outline, int body_end_label)
 {
     int label_result = latxs_label_dispose_in_tu(tb_list, ras_calls,
                                                 direct_calls,
                                                 has_inline_hras_call,
+                                                aot_call_outline,
                                                 body_end_label);
     if (label_result) {
         return label_result;
@@ -3980,6 +3992,7 @@ int translate_tb_in_tu(uint32 tb_num_in_tu, TranslationBlock **tb_list)
     int code_size = 0;
     int is_buffer_overflow = 0;
     bool has_inline_hras_call = false;
+    bool aot_call_outline = false;
     int body_end_label = -1;
 
     TRANSLATION_DATA *td = lsenv->tr_data;
@@ -4110,6 +4123,8 @@ retranslate_one_tb_in_tu:
             indirect_calls[i] = td->hras_indirect_call;
             has_inline_hras_call |= indirect_calls[i].valid ||
                                     indirect_calls[i].irq_deferred;
+            aot_call_outline |= in_aot_translate &&
+                                indirect_calls[i].irq_deferred;
         }
         if (direct_calls) {
             g_ptr_array_index(direct_calls, i) = td->hras_direct_call;
@@ -4181,7 +4196,7 @@ retranslate_one_tb_in_tu:
 
     code_nr = latxs_tr_ir2_assemble_in_tu(tb_list, ras_calls,
                                          direct_calls ? direct_calls->pdata : NULL,
-                                         has_inline_hras_call,
+                                         has_inline_hras_call, aot_call_outline,
                                          body_end_label);
     if (code_nr == TU_ASSEMBLE_ERR_HRAS_NJC_RANGE) {
         latxs_tr_fini();
