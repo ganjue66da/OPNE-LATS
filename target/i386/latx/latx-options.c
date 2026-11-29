@@ -67,6 +67,9 @@ int option_aot_fork = 0;
 int option_wait_aot = 0;
 int option_aot_load;
 int option_aot_tu_pretranslate;
+#ifdef CONFIG_SOFTMMU
+static bool aot_tu_pretranslate_explicit;
+#endif
 int option_aot_tu_pre_disasm;
 int option_aot_verify = 0;
 int option_aot_debug = 0;
@@ -1344,6 +1347,17 @@ static void latx_sys_check_options(void)
         option_aot_cross_page_tu = 0;
     }
 
+#ifdef CONFIG_SOFTMMU
+    /* Speculative same-page successors can inflate saved TUs even when
+     * training already covers the replay input. Make that expansion opt-in
+     * for native AOT-only cross-page TUs. Recorded successors and required
+     * CALL continuations have their own admission paths. */
+    if (!aot_tu_pretranslate_explicit && aot_cross_page_tu_enabled() &&
+        !jit_tu_requested() && !aot_llvm_codegen_enabled()) {
+        option_aot_tu_pretranslate = 0;
+    }
+#endif
+
     if (option_tucp_fast & ~TUCPFAST_ALL) {
         fprintf(stderr, "WARNING: tucpfast only supports bits 0x%x.\n", TUCPFAST_ALL);
         fprintf(stderr, "WARNING: tucpfast disabled.\n");
@@ -1722,7 +1736,13 @@ void latx_parse_options(QemuOpts *opts)
     parse_options_bool("tuhrascopy", option_tu_hras_opt_copy);
     parse_options_tu_mode_bit(opts, "tu", LATX_TU_MODE_JIT);
     parse_options_tu_mode_bit(opts, "aottu", LATX_TU_MODE_AOT);
-    parse_options_bool("aottupretb", option_aot_tu_pretranslate);
+    opt = qemu_opt_find(opts, "aottupretb");
+    if (opt) {
+        option_aot_tu_pretranslate = opt->value.boolean;
+#ifdef CONFIG_SOFTMMU
+        aot_tu_pretranslate_explicit = true;
+#endif
+    }
     parse_options_bool("aottupredisasm", option_aot_tu_pre_disasm);
     if (qemu_opt_find(opts, "tu") || qemu_opt_find(opts, "aottu")) {
         fprintf(stderr, "WARNING: tu/aottu are deprecated; use tumode. "
