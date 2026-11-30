@@ -35,6 +35,7 @@ void *load_file_to_mem_with_native_core(const char *file_name, uint64_t *size,
 FILE *aot_open_spool_file(void);
 #ifdef CONFIG_SOFTMMU
 bool aot_host_pc_in_main_ram(void *host_pc);
+uint8_t *aot_private_main_ram_page(uint64_t ram_addr);
 #else
 static inline bool aot_host_pc_in_main_ram(void *host_pc)
 {

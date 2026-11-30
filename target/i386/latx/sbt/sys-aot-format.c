@@ -97,6 +97,7 @@
 #define AOT_PCID_ASID_CODEGEN (UINT32_C(1) << 27)
 #define AOT_PCID_CACHE_CODEGEN (UINT32_C(1) << 28)
 #define AOT_TB_COMPACT_POINTER_CODEGEN (UINT32_C(1) << 29)
+#define AOT_CALL_FLAGS_CODEGEN (UINT32_C(1) << 30)
 
 /* Bits 6 and 7 were unused counter options, never emitted in the flags. */
 #define SHBR_LEVEL_SHIFT 6
@@ -267,6 +268,10 @@ static uint32_t get_aot_tu_codegen_flags(uint32_t aot_mode)
             ((option_ghbr & AOT_GHBR_LEVEL_MASK) << AOT_GHBR_LEVEL_SHIFT);
 
         if (aot_tu_enabled()) {
+            /* Older readers cannot track writes to proof-only pages. */
+            if (aot_tu_call_flags_enabled()) {
+                flags |= AOT_CALL_FLAGS_CODEGEN;
+            }
             if (option_irq_backedge) {
                 flags |= AOT_IRQ_BACKEDGE_CODEGEN;
             }

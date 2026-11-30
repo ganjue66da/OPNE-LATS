@@ -1138,24 +1138,15 @@ static int tb_disasm_one(IR1_INST *pir1,
     return 0;
 }
 
-static int tb_disasm_eflag_use_zero(TranslationBlock *tb,
-        CPUState *cpu, target_ulong pc,
+static int tb_disasm_eflag_use_zero_at(void *host_pc, target_ulong pc,
         target_ulong cs_base, uint32_t flags, int cflags)
 {
     TRANSLATION_DATA *td = lsenv->tr_data;
-    CPUX86State *env = cpu->env_ptr;
     target_ulong curr_pc;
-    tb_page_addr_t phys_pc;
-    void *host_pc;
     IR1_INST ir1list[64];
     IR1_INST *pir1;
     int codemode;
     int i = 0;
-
-    if (!flag_reduction_tu_pre_disasm() ||
-            (in_aot_translate && !option_aot_tu_pre_disasm)) {
-        return 0;
-    }
 
     codemode = (flags & HF_CS64_MASK) ? 64 :
                (flags & HF_CS32_MASK) ? 32 : 16;
@@ -1164,19 +1155,6 @@ static int tb_disasm_eflag_use_zero(TranslationBlock *tb,
         tb_ir1_info = mmap(NULL, 64* IR1_INST_SIZE,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    }
-
-    if (in_aot_translate) {
-        /* Only the current immutable code-page snapshot is available offline. */
-        if (get_page(pc) != get_page(tb->pc) || !tb->hva) {
-            return 0;
-        }
-        host_pc = (void *)(tb->hva + (pc & ~TARGET_PAGE_MASK));
-    } else {
-        phys_pc = get_page_addr_code_hostp_noexit(env, pc, &host_pc);
-        if (phys_pc == -1) {
-            return 0;
-        }
     }
 
     typeof(td->sys) saved_sys = td->sys;
@@ -1232,6 +1210,38 @@ out:
     return result;
 }
 
+static int tb_disasm_eflag_use_zero(TranslationBlock *tb, CPUState *cpu,
+        target_ulong pc, target_ulong cs_base, uint32_t flags, int cflags,
+        tb_page_addr_t *source_page)
+{
+    tb_page_addr_t phys_pc = -1;
+    void *host_pc;
+
+    if (!flag_reduction_tu_pre_disasm() ||
+            (in_aot_translate && !option_aot_tu_pre_disasm)) {
+        return 0;
+    }
+    if (in_aot_translate) {
+        /* Only the current immutable code-page snapshot is available here. */
+        if (get_page(pc) != get_page(tb->pc) || !tb->hva) {
+            return 0;
+        }
+        host_pc = (void *)(tb->hva + (pc & ~TARGET_PAGE_MASK));
+    } else {
+        phys_pc = get_page_addr_code_hostp_noexit(cpu->env_ptr, pc, &host_pc);
+        if (phys_pc == (tb_page_addr_t)-1) {
+            return 0;
+        }
+    }
+    int result = tb_disasm_eflag_use_zero_at(host_pc, pc, cs_base, flags,
+                                             cflags);
+
+    if (result && source_page && phys_pc != (tb_page_addr_t)-1) {
+        *source_page = phys_pc & TARGET_PAGE_MASK;
+    }
+    return result;
+}
+
 static void tu_tblist_optimize(CPUState *cpu,
 		 target_ulong cs_base, uint32_t flags, int cflags)
 {
@@ -1276,7 +1286,8 @@ static void tu_tblist_optimize(CPUState *cpu,
             }
             if (!target_tb) {
                 if (tb_disasm_eflag_use_zero(tb,
-                        cpu, tb->s_data->x86_target_pc, cs_base, flags, cflags))
+                        cpu, tb->s_data->x86_target_pc, cs_base, flags, cflags,
+                        NULL))
                 {
                     tb->s_data->eflag_use = 0;
                 }
@@ -1300,7 +1311,8 @@ static void tu_tblist_optimize(CPUState *cpu,
             }
             if (!target_tb) {
                 if (tb_disasm_eflag_use_zero(tb,
-                        cpu, tb->s_data->x86_target_pc, cs_base, flags, cflags))
+                        cpu, tb->s_data->x86_target_pc, cs_base, flags, cflags,
+                        NULL))
                 {
                     tb->s_data->eflag_use = 0;
                 }
@@ -1312,6 +1324,195 @@ static void tu_tblist_optimize(CPUState *cpu,
     }
 
 }
+
+#ifdef CONFIG_SOFTMMU
+enum {
+    AOT_CALLEE_FLAGS_EMPTY,
+    AOT_CALLEE_FLAGS_WRITING,
+    AOT_CALLEE_FLAGS_READY,
+    AOT_CALLEE_FLAGS_SLOTS = 1 << 15,
+    AOT_CALLEE_FLAGS_PROBES = 16,
+};
+
+typedef struct AOTCalleeFlagRecord {
+    target_ulong caller_pc, callee_pc;
+    tb_page_addr_t caller_page, callee_page;
+    uint32_t flags, cflags;
+    unsigned state;
+} AOTCalleeFlagRecord;
+
+/* Training hints, not load-time proofs. Publish each slot once so a fork
+ * snapshot can read READY entries without inheriting a writer's lock. */
+static AOTCalleeFlagRecord aot_callee_records[AOT_CALLEE_FLAGS_SLOTS];
+
+static tb_page_addr_t aot_callee_record(const TranslationBlock *tb,
+        target_ulong pc, tb_page_addr_t callee_page)
+{
+    tb_page_addr_t caller_page = tb_page_addr0(tb);
+    bool insert = callee_page != (tb_page_addr_t)-1;
+    bool saw_writer = false;
+
+    if (caller_page == (tb_page_addr_t)-1) {
+        return -1;
+    }
+    caller_page &= TARGET_PAGE_MASK;
+    uint64_t h = tb->pc ^ (pc * UINT64_C(0x9e3779b185ebca87)) ^
+                 (caller_page * UINT64_C(0xc2b2ae3d27d4eb4f));
+    h ^= h >> 32;
+    for (unsigned i = 0; i < AOT_CALLEE_FLAGS_PROBES; i++) {
+        AOTCalleeFlagRecord *r = &aot_callee_records[
+                (h + i) & (AOT_CALLEE_FLAGS_SLOTS - 1)];
+        unsigned state = qatomic_load_acquire(&r->state);
+
+        if (state == AOT_CALLEE_FLAGS_READY) {
+            if (r->caller_pc == tb->pc && r->callee_pc == pc &&
+                    r->caller_page == caller_page && r->flags == tb->flags &&
+                    r->cflags == tb->cflags) {
+                return r->callee_page;
+            }
+        } else if (state == AOT_CALLEE_FLAGS_EMPTY) {
+            if (!insert) {
+                break;
+            }
+            if (!saw_writer && qatomic_cmpxchg(&r->state, 0,
+                    AOT_CALLEE_FLAGS_WRITING) == AOT_CALLEE_FLAGS_EMPTY) {
+                r->caller_pc = tb->pc;
+                r->callee_pc = pc;
+                r->caller_page = caller_page;
+                r->callee_page = callee_page;
+                r->flags = tb->flags;
+                r->cflags = tb->cflags;
+                qatomic_store_release(&r->state, AOT_CALLEE_FLAGS_READY);
+                return callee_page;
+            }
+            /* Skip a racing write. Missing a hint is always safe. */
+            break;
+        } else {
+            saw_writer = true;
+        }
+    }
+    return -1;
+}
+
+/* Private to the current save attempt; never consult live x86 mappings. */
+static __thread AOTCalleeFlagPage aot_callee_pages[AOT_TU_MAX_PAGES];
+static __thread unsigned aot_callee_page_count, aot_callee_member_pages;
+
+static int aot_callee_page_slot(target_ulong vp, tb_page_addr_t pp)
+{
+    for (unsigned i = 0; i < aot_callee_page_count; i++) {
+        if (aot_callee_pages[i].vp == vp) {
+            return aot_callee_pages[i].pp == pp ? (int)i : -1;
+        }
+    }
+    return aot_callee_page_count < AOT_TU_MAX_PAGES ?
+        (int)aot_callee_page_count : -1;
+}
+
+static void aot_callee_append_page(int slot, target_ulong vp, tb_page_addr_t pp)
+{
+    if (slot == aot_callee_page_count) {
+        aot_callee_pages[aot_callee_page_count++] = (AOTCalleeFlagPage) {
+            .vp = vp, .pp = pp,
+        };
+    }
+}
+
+static bool aot_callee_flags_eligible(const TranslationBlock *tb,
+                                      target_ulong callee_pc)
+{
+    return tb->s_data->last_ir1_type == IR1_TYPE_CALL &&
+           (tb->flags & HF_CPL_MASK) == HF_CPL_MASK &&
+           (tb->flags & HF_CS64_MASK) && !(tb->flags & HF_TF_MASK) &&
+           !(tb->cflags & CF_SINGLE_STEP) && !tb->cs_base && tb->icount > 1 &&
+           get_page(tb->pc) != get_page(callee_pc);
+}
+
+static void aot_callee_prepare_pages(TranslationBlock **tb_list, unsigned count)
+{
+    aot_callee_page_count = aot_callee_member_pages = 0;
+    if (!in_aot_translate || !aot_tu_call_flags_enabled() ||
+            aot_file_code_view) {
+        return;
+    }
+    bool recorded = false;
+    for (unsigned i = 0; i < count; i++) {
+        const TranslationBlock *tb = tb_list[i];
+
+        target_ulong pc = tb->s_data->x86_target_pc;
+
+        if (aot_callee_flags_eligible(tb, pc) &&
+                aot_callee_record(tb, pc, -1) != -1) {
+            recorded = true;
+            break;
+        }
+    }
+    if (!recorded) {
+        return;
+    }
+    for (unsigned i = 0; i < count; i++) {
+        const TranslationBlock *tb = tb_list[i];
+        target_ulong vp = get_page(tb->pc);
+        tb_page_addr_t pp[] = { tb_page_addr0(tb), tb_page_addr1(tb) };
+
+        for (unsigned p = 0; p < ARRAY_SIZE(pp) && pp[p] != -1; p++) {
+            tb_page_addr_t page = pp[p] & TARGET_PAGE_MASK;
+            int slot = aot_callee_page_slot(vp, page);
+
+            if (slot < 0) {
+                aot_callee_page_count = 0;
+                return;
+            }
+            aot_callee_append_page(slot, vp, page);
+            vp += TARGET_PAGE_SIZE;
+        }
+    }
+    aot_callee_member_pages = aot_callee_page_count;
+}
+
+const AOTCalleeFlagPage *aot_tu_callee_flag_pages(unsigned *count)
+{
+    *count = aot_callee_page_count - aot_callee_member_pages;
+    return aot_callee_pages + aot_callee_member_pages;
+}
+
+static bool aot_callee_proves_no_flags(TranslationBlock *tb, target_ulong pc)
+{
+    target_ulong vp = get_page(pc);
+
+    if (!aot_callee_member_pages || !aot_callee_flags_eligible(tb, pc) ||
+            !flag_reduction_tu_pre_disasm()) {
+        return false;
+    }
+    tb_page_addr_t pp = aot_callee_record(tb, pc, -1);
+    if (pp == (tb_page_addr_t)-1) {
+        return false;
+    }
+    int slot = aot_callee_page_slot(vp, pp);
+
+    /* Limit growth to one additional page per TU. Proof-only references
+     * require whole-page write invalidation even if no TB covers the bytes. */
+    if (slot < 0 || slot < aot_callee_member_pages ||
+            (slot == aot_callee_page_count &&
+             aot_callee_page_count > aot_callee_member_pages)) {
+        return false;
+    }
+    uint8_t *snapshot = aot_private_main_ram_page(pp);
+    if (!snapshot ||
+            !tb_disasm_eflag_use_zero_at(snapshot + (pc - vp), pc,
+                                        tb->cs_base, tb->flags, tb->cflags)) {
+        return false;
+    }
+    aot_callee_append_page(slot, vp, pp);
+    return true;
+}
+
+static bool record_aot_callee_flags(const TranslationBlock *tb, target_ulong pc)
+{
+    return !in_aot_translate && option_aot_save && aot_tu_call_flags_enabled() &&
+           aot_callee_flags_eligible(tb, pc);
+}
+#endif
 
 bool tu_parse_pending_use(TranslationBlock *tb)
 {
@@ -1326,6 +1527,12 @@ bool tu_parse_pending_use(TranslationBlock *tb)
     if (tb->s_data->last_ir1_type == IR1_TYPE_CALL ||
         tb->s_data->last_ir1_type == IR1_TYPE_JUMP)
     {
+        target_ulong pc = tb->s_data->x86_target_pc;
+        tb_page_addr_t page = -1;
+        bool record = false;
+#ifdef CONFIG_SOFTMMU
+        record = record_aot_callee_flags(tb, pc);
+#endif
         target_tb = tb->s_data->next_tb[TU_TB_INDEX_TARGET];
         if (!target_tb && !in_aot_translate) {
             target_tb = tb_htable_lookup_noexit(cpu,
@@ -1333,13 +1540,33 @@ bool tu_parse_pending_use(TranslationBlock *tb)
             tb->s_data->next_tb[TU_TB_INDEX_TARGET] = target_tb;
         }
         if (!target_tb) {
-            if (tb_disasm_eflag_use_zero(tb,
-                    cpu, tb->s_data->x86_target_pc, cs_base, flags, cflags))
-            {
+#ifdef CONFIG_SOFTMMU
+            /* This only changes the CALL's exit liveness. Do not export a
+             * block-entry summary that depends on a separate code page. */
+            if (in_aot_translate && tb->s_data->last_ir1_type == IR1_TYPE_CALL &&
+                    aot_callee_proves_no_flags(tb, pc)) {
+                return true;
+            }
+#endif
+            if (tb_disasm_eflag_use_zero(tb, cpu, pc, cs_base, flags, cflags,
+                                       record ? &page : NULL)) {
+#ifdef CONFIG_SOFTMMU
+                if (page != (tb_page_addr_t)-1) {
+                    aot_callee_record(tb, pc, page);
+                }
+#endif
                 return true;
             }
         }
         if (target_tb && target_tb->s_data->eflag_use == 0) {
+#ifdef CONFIG_SOFTMMU
+            if (record && target_tb->pc == pc &&
+                    tb_page_addr0(target_tb) != -1 &&
+                    !(tb_cflags(target_tb) & (CF_INVALID | CF_NO_ACTIVE))) {
+                aot_callee_record(tb, pc,
+                                  tb_page_addr0(target_tb) & TARGET_PAGE_MASK);
+            }
+#endif
             return true;
         }
     }
@@ -1349,6 +1576,9 @@ bool tu_parse_pending_use(TranslationBlock *tb)
 static void tu_optimize_ir1(CPUState *cpu, TranslationBlock **tb_list,
         uint32_t tb_num, target_ulong cs_base, uint32_t flags, int cflags)
 {
+#ifdef CONFIG_SOFTMMU
+    aot_callee_prepare_pages(tb_list, tb_num);
+#endif
     for (int i = 0; i < tb_num; i++) {
         lsenv->tr_data->ir1_inst_array = tb_list[i]->s_data->ir1;
         lsenv->tr_data->ir1_nr = tb_list[i]->icount;

@@ -24,6 +24,29 @@ bool aot_host_pc_in_main_ram(void *host_pc)
 
     return block && block->mr == current_machine->ram;
 }
+
+/* Unlike a live TB's address, a recorded hint may name a stale RAM offset.
+ * Main RAM lasts through save; refuse a shared mapping that can change after
+ * the fork, between re-disassembly and page serialization. */
+uint8_t *aot_private_main_ram_page(uint64_t ram_addr)
+{
+    MemoryRegion *ram = current_machine->ram;
+    RAMBlock *block = ram ? ram->ram_block : NULL;
+
+    if (!block || qemu_ram_is_shared(block) ||
+        (ram_addr & ~TARGET_PAGE_MASK)) {
+        return NULL;
+    }
+    ram_addr_t offset = qemu_ram_get_offset(block);
+    ram_addr_t length = qemu_ram_get_used_length(block);
+    uint8_t *host = qemu_ram_get_host_addr(block);
+
+    if (!host || ram_addr < offset || length < TARGET_PAGE_SIZE ||
+        ram_addr - offset > length - TARGET_PAGE_SIZE) {
+        return NULL;
+    }
+    return host + (ram_addr - offset);
+}
 #endif
 
 FILE *aot_open_spool_file(void)

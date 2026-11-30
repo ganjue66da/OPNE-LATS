@@ -518,6 +518,18 @@ static inline bool tucp_generation_enabled(void)
     return option_tucp_generation != 0;
 }
 
+static inline bool aot_tu_call_flags_enabled(void)
+{
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    return option_aot_tu_pre_disasm && aot_cross_page_tu_enabled() &&
+           option_tucp_fast == TUCPFAST_ALL &&
+           tucp_generation_enabled() &&
+           (!option_soft_ras || (option_rastoptp && option_tu_hras));
+#else
+    return false;
+#endif
+}
+
 static inline bool tucp_generation_memset(void)
 {
     return option_tucp_generation == TUCPGEN_MEMSET;

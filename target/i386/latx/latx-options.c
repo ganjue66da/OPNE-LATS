@@ -1977,6 +1977,8 @@ void dump_latxs_options(void)
             option_aot_tu_pretranslate);
     latx_options_printf("[LATX-SYS] aot tu disasm   = %d\n",
             option_aot_tu_pre_disasm);
+    latx_options_printf("[LATX-SYS] aot call flags  = %d\n",
+            aot_tu_call_flags_enabled());
     latx_options_printf("[LATX-SYS]       tu max tb = %d\n", option_tu_max_tb);
     latx_options_printf("[LATX-SYS]   aot tu max tb = %d\n",
                        option_aot_tu_max_tb);

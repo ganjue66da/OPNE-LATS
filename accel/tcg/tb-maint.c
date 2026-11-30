@@ -1865,7 +1865,7 @@ tb_invalidate_phys_page_range__locked(struct page_collection *pages,
     uint32_t mtcc_id = 0;
 
 #ifdef CONFIG_LATX_TU
-    /* Any byte in this physical source page can change the appended CORE. */
+    /* A write can change an appended native core or a saved CALL proof. */
     for (mtcc_id = 0; mtcc_id < n_mtcc; ++mtcc_id) {
         while (p->native_source_owners[mtcc_id]) {
             NativeSourceOwner *link = p->native_source_owners[mtcc_id];

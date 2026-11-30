@@ -17,6 +17,14 @@ void get_last_info(TranslationBlock *tb, IR1_INST *pir1);
 bool tu_parse_pending_use(TranslationBlock *tb);
 //#endif
 #ifdef CONFIG_LATX_TU
+#ifdef CONFIG_SOFTMMU
+typedef struct AOTCalleeFlagPage {
+    target_ulong vp;
+    tb_page_addr_t pp;
+} AOTCalleeFlagPage;
+
+const AOTCalleeFlagPage *aot_tu_callee_flag_pages(unsigned *count);
+#endif
 /*
  * The reason why MAX_TB_IN_CACHE > MAX_TB_IN_TU is
  * TBs in TU sometimes need to translate next guest_pc

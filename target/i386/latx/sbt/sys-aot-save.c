@@ -963,6 +963,7 @@ typedef struct AOTCrossPageSpool {
     size_t ref_capacity;
     void *code_rewind;
     uint32_t mtcc_id;
+    size_t callee_proof_pages;
     int mapping_rejects[AOT_TU_MAPPING_RESULT_COUNT];
 } AOTCrossPageSpool;
 
@@ -1176,6 +1177,25 @@ static AOTCrossPageTUResult aot_spool_cross_page_tu(
         result = AOT_TU_SAVE_RETRY;
         goto out;
     }
+    unsigned proof_count = 0;
+#ifdef CONFIG_SOFTMMU
+    const AOTCalleeFlagPage *proofs = aot_tu_callee_flag_pages(&proof_count);
+
+    /* These exact bytes justified removing flags from the caller. Publish
+     * them as normal TU dependencies, even though no member executes here. */
+    for (unsigned i = 0; i < proof_count; i++) {
+        const void *page = aot_private_main_ram_page(proofs[i].pp);
+
+        if (mapping_count == AOT_TU_MAX_PAGES || !page) {
+            goto out;
+        }
+        mappings[mapping_count++] = (AOTTUSavePage) {
+            .guest_page_addr = proofs[i].vp,
+            .ram_page_addr = proofs[i].pp,
+            .page_fingerprint = get_page_fingerprint(page),
+        };
+    }
+#endif
     if (spool->record_count == SIZE_MAX ||
             spool->ref_count > SIZE_MAX - mapping_count ||
             !aot_cross_page_reserve((void **)&spool->records,
@@ -1205,6 +1225,7 @@ static AOTCrossPageTUResult aot_spool_cross_page_tu(
     }
 
     size_t record_index = spool->record_count++;
+    spool->callee_proof_pages += proof_count;
     spool->records[record_index] = (AOTTUSpoolRecord) {
         .file_offset = start,
         .size = end - start,
@@ -1469,6 +1490,10 @@ static bool save_tu_cross_page(AOTSaveContext *ctx,
                                            aot_spool_cross_page_tu, &spool)) {
         fprintf(stderr, "[AOT] Save: cross-page TU retranslation failed\n");
         goto out;
+    }
+    if (aot_tu_call_flags_enabled()) {
+        fprintf(stderr, "[LATS-AOT-CALL-FLAGS] proof_pages=%zu\n",
+                spool.callee_proof_pages);
     }
     if (spool.mapping_rejects[AOT_TU_MAPPING_PAGE_LIMIT] ||
             spool.mapping_rejects[AOT_TU_MAPPING_CONFLICT] ||

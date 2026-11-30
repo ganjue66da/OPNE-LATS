@@ -97,6 +97,19 @@ static aot_tail *get_aot_tail(int fd) {
 main = r'''
 int main(void) {
     strcpy(saved.aot_version, AOT_VERSION);
+    if (HAVE_TU) {
+        option_tu_mode = LATX_TU_MODE_AOT;
+        option_sys_aot = 1;
+        option_aot_cross_page_tu = 1;
+        assert(get_aot_tu_codegen_flags(AOT_USER) & AOT_CALL_FLAGS_CODEGEN);
+        assert(!(get_aot_tu_codegen_flags(AOT_CORE) &
+                 AOT_CALL_FLAGS_CODEGEN));
+        option_aot_cross_page_tu = 0;
+        assert(!(get_aot_tu_codegen_flags(AOT_USER) &
+                 AOT_CALL_FLAGS_CODEGEN));
+        option_tu_mode = 0;
+        option_aot_cross_page_tu = 1;
+    }
     for (int mode = AOT_CORE; mode <= AOT_USER; mode++) {
         for (int before = 0; before <= 3; before++) {
             option_int_opt = before;
@@ -348,7 +361,9 @@ with tempfile.TemporaryDirectory(prefix="aottucp-policy-") as directory:
     test = path / "test.c"
     test.write_text(prefix + defines + "\n" +
                     "\n".join(f"static int {name};" for name in options) +
-                    "\n" + codegen + flags + read_tail + save_tail + integrity + main)
+                    "\nstatic bool aot_tu_call_flags_enabled(void)\n"
+                    "{ return aot_tu_enabled() && option_aot_cross_page_tu; }\n" +
+                    codegen + flags + read_tail + save_tail + integrity + main)
     for enabled in (0, 1):
         command = shlex.split(os.environ.get("CC", "cc"))
         command += ["-std=c11", f"-DHAVE_TU={enabled}",

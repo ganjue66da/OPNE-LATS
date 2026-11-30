@@ -2833,6 +2833,28 @@ static inline aot_block *aot_tu_blocks(aot_tu_head *tu_head)
     return (aot_block *)(aot_tu_pages(tu_head) + tu_head->page_count);
 }
 
+/* Ordinary member ranges cannot invalidate writes to a proof-only page. */
+static bool aot_tu_has_nonmember_page(const aot_tu_head *tu,
+        const aot_tu_page *pages, const aot_block *blocks)
+{
+    uint64_t anchor = tu->first_pc & TARGET_PAGE_MASK;
+    uint32_t covered = 0;
+
+    for (uint32_t i = 0; i < tu->tb_count; i++) {
+        uint64_t vpage = blocks[i].pc & TARGET_PAGE_MASK;
+
+        for (uint32_t p = 0; p < tu->page_count; p++) {
+            uint64_t page = anchor + pages[p].pc_delta;
+
+            if (page == vpage || (blocks[i].page_addr[1] != -1 &&
+                                  page == vpage + TARGET_PAGE_SIZE)) {
+                covered |= 1U << p;
+            }
+        }
+    }
+    return covered != (1U << tu->page_count) - 1;
+}
+
 typedef struct AOTTUStaticSummary {
     uintptr_t tu;
     uint32_t file_generation;
@@ -2840,6 +2862,7 @@ typedef struct AOTTUStaticSummary {
     uint32_t native_linked_count, native_indirect_count, native_osr_count;
     vaddr anchor_page;
     bool relocs_valid;
+    bool callee_proof_pages;
 } AOTTUStaticSummary;
 
 static __thread AOTTUStaticSummary aot_tu_static_cache;
@@ -2859,6 +2882,10 @@ static AOTTUStaticSummary aot_tu_static_summary(aot_tu_head *tu_head,
             .tu = (uintptr_t)tu_head,
             .file_generation = aot_file_generation,
             .anchor_page = anchor_page,
+            .callee_proof_pages = aot_tu_call_flags_enabled() &&
+                tu_head->page_count > 1 &&
+                aot_tu_has_nonmember_page(tu_head, aot_tu_pages(tu_head),
+                                          blocks),
         };
 
         for (unsigned i = 0; i < tu_head->rel_count; i++) {
@@ -4287,7 +4314,8 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
      * and every host-PC record before exposing any member. Dependencies and
      * old-owner pages stay locked through per-member canonical publication. */
 #ifndef CONFIG_USER_ONLY
-    if (native_core && !tb_register_native_source_pages(curr_tb_vector[0])) {
+    if ((native_core || summary.callee_proof_pages) &&
+            !tb_register_native_source_pages(curr_tb_vector[0])) {
         aot_request_tb_flush(cpu, mtcc_id, locked_phys_pc);
     }
 #endif
