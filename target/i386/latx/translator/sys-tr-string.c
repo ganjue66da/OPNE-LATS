@@ -111,6 +111,31 @@ static void latxs_load_string_step_to_ir2(IR2_OPND *setp,
     latxs_ra_free_temp(&tmp_step);
 }
 
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+static void latxs_align_aot_rep_stosb_loop(IR1_INST *pir1)
+{
+    TranslationBlock *tb = lsenv->tr_data->curr_tb;
+
+    if (!in_aot_translate || !tb_is_tu(tb) || !latxs_tu_full_tier(tb) ||
+        !aot_cross_page_tu_enabled() || ir1_opcode(pir1) != X86_INS_STOSB ||
+        !latxs_ir1_has_prefix_rep(pir1) || latxs_ir1_addr_size(pir1) != 8 ||
+        (tb->flags & (HF_CPL_MASK | HF_CS64_MASK)) !=
+            (HF_CPL_MASK | HF_CS64_MASK) || !can_do_hamt(lsenv->cpu_state)) {
+        return;
+    }
+
+    /* The direct loop is ST.B, SUB.D, ADDI.D, BNE. The saved TU keeps
+     * its alignment when loaded, including the offset after its lookup
+     * table. Place padding before the label so the backedge skips it. */
+    unsigned offset = get_current_inst_addr(tb) & (CODE_GEN_ALIGN - 1);
+    if (offset + 4 * sizeof(uint32_t) > CODE_GEN_ALIGN) {
+        for (; offset < CODE_GEN_ALIGN; offset += sizeof(uint32_t)) {
+            latxs_append_ir2_opnd0_(lisa_nop);
+        }
+    }
+}
+#endif
+
 static void latxs_tr_gen_string_loop_start(IR1_INST *pir1,
         IR2_OPND *loop, IR2_OPND *exit,
         int load_step, IR2_OPND *step)
@@ -151,6 +176,9 @@ static void latxs_tr_gen_string_loop_start(IR1_INST *pir1,
     /* 3. loop starts */
     IR2_OPND label_loop = latxs_ir2_opnd_new_label();
     if (!is_icount) {
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+        latxs_align_aot_rep_stosb_loop(pir1);
+#endif
         latxs_append_ir2_opnd1(LISA_LABEL, &label_loop);
     }
     *loop = label_loop;
