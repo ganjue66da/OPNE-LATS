@@ -97,6 +97,8 @@ struct separated_data{
     TranslationBlock *next_tb[2];
     union {
         void *host_addr[2];
+        /* Native training TUs reuse their decode addresses after emission. */
+        uint64_t aot_branch_sample;
         /* AOT TU sidecars no longer need the translator's host addresses. */
         struct {
             const void *aot_native_call_entry;
@@ -415,6 +417,9 @@ struct TranslationBlock {
     uint16_t tier_counter_start, tier_counter_end; /* Entry gate / counter stub offset. */
 #endif
     uint8_t opt_mmio_type;
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    bool aot_branch_profile;
+#endif
 #define PTN_EFLAG_TYPE_INVALID  0
 #define PTN_EFLAG_TYPE_X86SUB   1
 #define PTN_EFLAG_TYPE_X86AND   2
