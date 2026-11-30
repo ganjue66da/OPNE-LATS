@@ -1209,11 +1209,15 @@ static void latxs_options_check_tu_hras(void)
     /* A software-RAS hit enters the private return without another page
      * check. Every entry to its owning TU must validate all member pages.
      * Fall back as a whole, including RET, to preserve software-RAS pairing. */
+    /* Native AOT TUs track the saved dependencies at load time. */
+    bool tracked = jit_tu_requested() ? cp_tu() && cp_tu_pages() :
+        !option_tiered && option_tu_hras == 2 && aot_cross_page_tu_enabled() &&
+        option_rastoptp && option_soft_ras && !aot_llvm_codegen_enabled();
+
     if (option_tu_hras &&
-        !(jit_tu_requested() && cp_tu() && cp_tu_pages() &&
-          tucp_fast_lookup_check() &&
+        !(tracked && tucp_fast_lookup_check() &&
           tucp_fast_direct_check() && tucp_fast_fsht_check())) {
-        warn_report("tuhras requires JIT TU page tracking and lookup, direct "
+        warn_report("tuhras requires tracked TU pages and lookup, direct "
                     "and FSHT page checks; using software RAS");
         option_tu_hras = 0;
     }

@@ -33,8 +33,11 @@ c = r'''
 #include <stdlib.h>
 static int option_tu_hras, option_cross_page_tu, option_tucp_fast;
 static int option_intb_njc, warnings;
-static int jit_requested = 1;
+static int option_tiered, option_rastoptp, option_soft_ras;
+static bool jit_requested = true, aot_pages, llvm_codegen;
 static bool jit_tu_requested(void) { return jit_requested; }
+static bool aot_cross_page_tu_enabled(void) { return aot_pages; }
+static bool aot_llvm_codegen_enabled(void) { return llvm_codegen; }
 #define error_report(...) (++warnings)
 #define warn_report(...) (++warnings)
 '''
@@ -122,7 +125,7 @@ static int explore(ADDRX next_pc)
 /* Compile the actual indirect CALL hint condition, including any CPU gate. */
 #define HF_CS64_MASK (1u << 15)
 #define HF_CPL_MASK 3u
-static int option_rastoptp, option_soft_ras, option_aot_save, in_aot_translate;
+static int option_aot_save, in_aot_translate;
 static bool latxs_hras_jit_translate(const TranslationBlock *tb)
 { (void)tb; return !in_aot_translate && !option_aot_save; }
 static bool latxs_hras_aot_translate(void) { return false; }
@@ -266,7 +269,27 @@ c += r'''
     jit_requested = 0; option_tu_hras = 2; warnings = 0;
     latxs_options_check_tu_hras();
     assert(option_tu_hras == 0 && warnings == 1);
-    jit_requested = 1;
+
+    /* Cached native TUs use file dependencies in place of JIT page tracking. */
+    option_cross_page_tu = 0;
+    option_rastoptp = option_soft_ras = 1;
+    aot_pages = true;
+    option_tu_hras = 2; warnings = 0;
+    latxs_options_check_tu_hras();
+    assert(option_tu_hras == 2 && warnings == 0);
+
+    option_tucp_fast &= ~TUCPFAST_DIRECT_CHECK;
+    latxs_options_check_tu_hras();
+    assert(option_tu_hras == 0 && warnings == 1);
+    option_tucp_fast = 63;
+    llvm_codegen = true;
+    option_tu_hras = 2; warnings = 0;
+    latxs_options_check_tu_hras();
+    assert(option_tu_hras == 0 && warnings == 1);
+
+    llvm_codegen = aot_pages = false;
+    option_cross_page_tu = 9;
+    jit_requested = true;
     for (int cross = 0; cross < 2; cross++) {
         for (int valid = 0; valid < 2; valid++) {
             cross_enabled = cross; mapped = valid; creates = pushes = 0;
