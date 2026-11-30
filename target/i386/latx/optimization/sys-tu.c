@@ -4603,8 +4603,10 @@ static TranslationBlock *aot_tb_create_internal(CPUState *cpu,
 static TranslationBlock *aot_tb_create(CPUState *cpu, target_ulong pc,
         uintptr_t hva, TranslationBlock *aot_tb, int max_insns, bool recorded)
 {
-    unsigned size = recorded && aot_hot_region_save_enabled() &&
-        !aot_file_code_view ? aot_tb->size : 0;
+    /* Re-decode a recorded span using both pages of the save snapshot. */
+    unsigned size = recorded && !aot_file_code_view &&
+        (aot_hot_region_save_enabled() ||
+         tb_page_addr1(aot_tb) != (tb_page_addr_t)-1) ? aot_tb->size : 0;
     TranslationBlock *tb = aot_tb_create_internal(cpu, pc, hva, aot_tb,
                                                    max_insns, recorded, size);
 

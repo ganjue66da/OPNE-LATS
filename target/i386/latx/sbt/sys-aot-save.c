@@ -293,9 +293,13 @@ static inline bool not_save_base(const TranslationBlock *tb)
         return true;
     }
     if (page1 != (tb_page_addr_t)-1) {
-        return (!aot_save_exact_hot_tu(tb) &&
-                !(aot_hot_region_save_enabled() && !tb_is_tu(tb) &&
-                  (tb->flags & HF_CPL_MASK) == HF_CPL_MASK && cp_tu_cptb())) ||
+        bool native_tu = !option_tiered && !option_aot_hot &&
+            !option_llvm_aot && aot_cross_page_tu_enabled() && !tb->quicktrans;
+        bool recorded_user = (aot_hot_region_save_enabled() || native_tu) &&
+            !tb_is_tu(tb) && (tb->flags & HF_CPL_MASK) == HF_CPL_MASK &&
+            cp_tu_cptb();
+
+        return (!aot_save_exact_hot_tu(tb) && !recorded_user) ||
                (tb_cflags(tb) & CF_NO_ACTIVE) ||
                !latx_hot_code_mapping(tb->pc, tb->size, page_addr, page1,
                                      page_addr, page1) ||
