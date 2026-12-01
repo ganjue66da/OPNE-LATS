@@ -244,6 +244,27 @@ static int cmp_u64(uint64_t a, uint64_t b)
     return (a > b) - (a < b);
 }
 
+static int hot_pc_cmp(const void *a, const void *b)
+{
+    return cmp_u64(*(const uint64_t *)a, *(const uint64_t *)b);
+}
+
+bool latx_hot_member_pcs_unique(const LatxHotBlock *blocks, unsigned count)
+{
+    uint64_t pcs[LATX_HOT_MEMBERS];
+
+    for (unsigned i = 0; i < count; i++) {
+        pcs[i] = blocks[i].pc;
+    }
+    qsort(pcs, count, sizeof(pcs[0]), hot_pc_cmp);
+    for (unsigned i = 1; i < count; i++) {
+        if (pcs[i] == pcs[i - 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int block_order(const LatxHotBlock *a, const LatxHotBlock *b)
 {
     int cmp = cmp_u64(a->key.cr3, b->key.cr3);
@@ -612,6 +633,20 @@ static void build_candidate(const LatxHotTable *table, const LatxHotEntry *seed,
      * Reuse that rejection instead of rebuilding the same cold region. */
     if (!seed->block.optimized && c->reason != LATX_HOT_SELECT && old_reachable) {
         build_candidate_inner(table, seed, epoch, policy, c, false);
+    }
+
+    /*
+     * Check PC uniqueness for owner-local recipes before exclusive admission.
+     */
+    if (c->reason == LATX_HOT_SELECT) {
+        for (unsigned i = 0; i < c->count; i++) {
+            if (c->blocks[i].owner_local) {
+                if (!latx_hot_member_pcs_unique(c->blocks, c->count)) {
+                    c->reason = LATX_HOT_INELIGIBLE;
+                }
+                break;
+            }
+        }
     }
 }
 

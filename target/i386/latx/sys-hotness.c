@@ -791,6 +791,7 @@ static bool hot_snapshot(CPUX86State *env, const TranslationBlock *tb,
             }
         }
         if (block->optimized) {
+            block->owner_local = tb_is_lookup_private(tb);
             block->owner = tb_tu_identity(tb);
             for (unsigned i = 0; i < 2; i++) {
                 block->owner_links[i] = (uintptr_t)tb->s_data->next_tb[i];

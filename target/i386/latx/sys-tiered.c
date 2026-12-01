@@ -385,29 +385,6 @@ static TranslationBlock *hot_live_local_tb(const LatxHotBlock *b,
     return NULL;
 }
 
-static int hot_pc_cmp(const void *a, const void *b)
-{
-    vaddr x = *(const vaddr *)a, y = *(const vaddr *)b;
-
-    return x < y ? -1 : x > y;
-}
-
-static bool hot_member_pcs_unique(const LatxHotBlock *blocks, unsigned count)
-{
-    vaddr pcs[LATX_HOT_MEMBERS];
-
-    for (unsigned i = 0; i < count; i++) {
-        pcs[i] = blocks[i].pc;
-    }
-    qsort(pcs, count, sizeof(pcs[0]), hot_pc_cmp);
-    for (unsigned i = 1; i < count; i++) {
-        if (pcs[i] == pcs[i - 1]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static void tier_admit_batch(const HotBatch *result, uint64_t now)
 {
     for (unsigned i = 0; i < result->count; i++) {
@@ -513,7 +490,8 @@ static void tier_admit_batch(const HotBatch *result, uint64_t now)
         }
         /* A graph can see both the canonical and local copy of one key.
          * A single TU cannot publish both copies. Leave its owners live. */
-        valid &= !a.owner_local_members || hot_member_pcs_unique(blocks, c->count);
+        valid &= !a.owner_local_members ||
+                 latx_hot_member_pcs_unique(blocks, c->count);
         if (!valid) {
             qemu_mutex_lock(&tier_lock);
             tier_stats.stale++;

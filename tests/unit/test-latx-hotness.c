@@ -405,6 +405,43 @@ static void test_optimized_growth(void)
     assert(!result.reasons[LATX_HOT_SELECT]); /* No endless TU recompiles. */
 }
 
+static void test_owner_local_pc_alias(void)
+{
+    latx_hot_reset(&table);
+    LatxHotBlock a = block(490, 4), b = block(491, 4);
+    LatxHotCandidate *candidate = &scratch.candidates[0];
+
+    a.optimized = b.optimized = true;
+    b.owner_local = true;
+    a.owner = 1;
+    b.owner = 2;
+    b.pc = a.pc;
+    b.phys_pc = a.phys_pc;
+    a.links[0] = b.key.token;
+    b.links[0] = a.key.token;
+    observe(&a, 8, 0);
+    observe(&b, 8, 0);
+
+    assert(!latx_hot_candidate(&table, a.key, 0, &policy, candidate));
+    assert(candidate->reason == LATX_HOT_INELIGIBLE);
+    select_at(0);
+    assert(!result.reasons[LATX_HOT_SELECT]);
+
+    /* A different live member with a distinct PC forms a valid region. */
+    assert(latx_hot_forget(&table, b.key.token) == 1);
+    b.key.token++;
+    b.pc += 16;
+    b.phys_pc += 16;
+    a.links[0] = b.key.token;
+    latx_hot_track(&table, &a, 0);
+    observe(&b, 8, 0);
+    assert(latx_hot_candidate(&table, a.key, 0, &policy, candidate));
+    assert(candidate->count == 2);
+    select_at(0);
+    assert(result.reasons[LATX_HOT_SELECT] == 1);
+    assert(result.selected[0].count == 2);
+}
+
 /* An already optimized entry may grow forward to a newly hot path. */
 static void test_optimized_reseed(void)
 {
@@ -778,6 +815,7 @@ int main(void)
     test_overlap_output_and_ineligible();
     test_bounds_and_saturation();
     test_optimized_growth();
+    test_owner_local_pc_alias();
     test_optimized_reseed();
     test_hot_bridge_and_return_tail();
     test_return_tail_bounds();

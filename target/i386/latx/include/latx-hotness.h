@@ -89,7 +89,7 @@ typedef struct LatxHotBlock {
     uint32_t flags, cflags;
     uint16_t instructions, bytes;
     uint32_t executions; /* Frequency evidence, never fabricated time heat. */
-    bool eligible, optimized, call, returns;
+    bool eligible, optimized, owner_local, call, returns;
 } LatxHotBlock;
 
 typedef struct LatxHotEntry {
@@ -164,6 +164,7 @@ typedef struct LatxHotResult {
     uint32_t spent_ns;
 } LatxHotResult;
 
+bool latx_hot_member_pcs_unique(const LatxHotBlock *blocks, unsigned count);
 void latx_hot_track(LatxHotTable *table, const LatxHotBlock *block,
                     uint64_t epoch);
 void latx_hot_observe_counter(LatxHotTable *table, const LatxHotBlock *block,

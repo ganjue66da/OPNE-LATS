@@ -167,7 +167,22 @@ static uint64_t tb_page_addr0(const TranslationBlock *t) { return t->page0; }
 static uint64_t tb_page_addr1(const TranslationBlock *t) { return t->page1; }
 static void tb_phys_invalidate_for_promotion(TranslationBlock *t)
 { assert(current_cpu->exclusive); invalidated++; t->cflags|=CF_INVALID; }
-""" + function('static void tier_cancel(') + function('static TranslationBlock *hot_live_local_tb(') + function('static int hot_pc_cmp(') + function('static bool hot_member_pcs_unique(') + function('static void tier_admit_batch(') + function('static void tier_admit_work(') + function('static bool tier_budget_ready(') + function('bool latxs_tier_ready(') + function('bool latxs_tier_pending(') + function('void latxs_tier_run_pending(') + function('static void tier_publish_work(') + function('static void tier_request_dispatch(') + function('void latxs_tier_drain_fast(') + function('static bool tier_fast_duplicate(') + function('static void tier_submit(') + function('void latxs_tier_select_one(') + r"""
+""" + (
+    function('static void tier_cancel(')
+    + function('static TranslationBlock *hot_live_local_tb(')
+    + function('static void tier_admit_batch(')
+    + function('static void tier_admit_work(')
+    + function('static bool tier_budget_ready(')
+    + function('bool latxs_tier_ready(')
+    + function('bool latxs_tier_pending(')
+    + function('void latxs_tier_run_pending(')
+    + function('static void tier_publish_work(')
+    + function('static void tier_request_dispatch(')
+    + function('void latxs_tier_drain_fast(')
+    + function('static bool tier_fast_duplicate(')
+    + function('static void tier_submit(')
+    + function('void latxs_tier_select_one(')
+) + r"""
 static LatxHotCandidate candidates[LATX_HOT_SELECTED];
 static void reset(void)
 {
