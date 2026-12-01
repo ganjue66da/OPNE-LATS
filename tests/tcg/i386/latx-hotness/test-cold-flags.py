@@ -45,21 +45,26 @@ struct TranslationBlock {
     unsigned pc;
     TBData *s_data;
     struct { void *ptr; } tc;
-    bool member;
+    bool member, tier_hot;
 };
-static struct { TranslationBlock *curr_tb; } td;
+static struct { TranslationBlock *curr_tb; int ir2_asm_nr; } td;
 static struct { __typeof__(td) *tr_data; } local_env = { &td };
 #define lsenv (&local_env)
 static struct { int flags; } tu;
 #define tu_data (&tu)
 static int option_int_opt;
 static bool adjacent, interrupt_check, cross_page_direct;
+static bool aot_branch_recording;
+static struct { TranslationBlock *branch; IR2_OPND cold_label;
+    int branch_end; bool emitted; } *aot_branch_layout;
 static bool tb_is_in_tb_list(TranslationBlock *tb) { return tb->member; }
 static bool tb_is_adjacent(TranslationBlock *a, TranslationBlock *b)
 { (void)a; (void)b; return adjacent; }
 static unsigned get_page(unsigned pc) { return pc >> 12; }
 static unsigned ir1_addr(IR1_INST *i) { return i->pc; }
 static unsigned ir1_addr_next(IR1_INST *i) { return i->next; }
+static unsigned ir1_target_addr(IR1_INST *i) { return i->pc - 1; }
+static bool ir1_is_branch(IR1_INST *i) { return true; }
 static bool latxs_check_interrupt_at_block_end(void) { return interrupt_check; }
 static bool tucp_fast_tu_direct(void) { return cross_page_direct; }
 static bool latxs_ir2_opnd_is_inv(IR2_OPND *o) { return o->_type == IR2_OPND_INV; }
@@ -77,6 +82,14 @@ static void latxs_append_ir2_opnd3(int op, IR2_OPND *a, IR2_OPND *b, IR2_OPND *l
 static void latxs_append_ir2_opnda(int op, int ignored) { (void)ignored; emit(op,100); }
 static int get_current_inst_addr(TranslationBlock *tb) { (void)tb; return count * 4; }
 static int bcc_opcode_convert(int op) { return op == LISA_BEQZ ? LISA_BNEZ : LISA_BEQZ; }
+static void tu_emit_condition(int op, IR2_OPND *a, IR2_OPND *b, IR2_OPND *label)
+{ emit(op, label->val); }
+static bool aot_branch_backward_next(TranslationBlock *t, TranslationBlock *n, unsigned pc)
+{ return false; }
+static bool aot_branch_local_edges(TranslationBlock *t, TranslationBlock *n, TranslationBlock *b)
+{ return false; }
+static void aot_profile_tu_branch(TranslationBlock *t, int op, IR2_OPND *a, IR2_OPND *b)
+{ assert(false); }
 static void tu_jcc_nop_gen(TranslationBlock *tb, int n, bool target)
 { (void)tb; (void)n; emit(LISA_B, target ? 100 : 101); }
 static bool latxs_tr_generate_hot_conditional_exit(IR1_INST *branch, int succ,

@@ -61,6 +61,14 @@ typedef struct AOTBranchLayout {
 /* Scoped to emission; the guest CFG and the IR1 analyses keep PC order. */
 static __thread AOTBranchLayout *aot_branch_layout;
 static __thread bool aot_branch_recording;
+#ifdef CONFIG_SOFTMMU
+static __thread GHashTable *aot_cold_backedges;
+
+bool latxs_tu_aot_cold_backedge(const TranslationBlock *tb)
+{
+    return aot_cold_backedges && g_hash_table_contains(aot_cold_backedges, tb);
+}
+#endif
 
 #define TU_RETRY_ORIGINAL_LAYOUT (-4)
 #define TU_ASSEMBLE_RETRY_ORIGINAL_LAYOUT (-5)
@@ -3145,6 +3153,31 @@ static void tu_emit_condition(IR2_OPCODE op, IR2_OPND *cond0, IR2_OPND *cond1,
 }
 
 #ifdef CONFIG_SOFTMMU
+static bool aot_branch_same_page(const TranslationBlock *tb,
+                                 const TranslationBlock *next)
+{
+    return next && tb->s_data->last_ir1_type == IR1_TYPE_BRANCH &&
+           (tb->flags & (HF_CPL_MASK | HF_CS64_MASK)) ==
+               (HF_CPL_MASK | HF_CS64_MASK) && !tb->cs_base &&
+           !(tb->flags & (HF_TF_MASK | HF_INHIBIT_IRQ_MASK)) &&
+           !(tb_cflags(tb) & (CF_NO_GOTO_TB | CF_USE_ICOUNT | CF_SINGLE_STEP |
+                            CF_NOIRQ | CF_LAST_IO | CF_PCREL)) &&
+           next->pc == tb->pc + tb->size &&
+           get_page(tb->pc) == get_page(next->pc) &&
+           tb_page_addr0(tb) != (tb_page_addr_t)-1 &&
+           get_page(tb_page_addr0(tb)) == get_page(tb_page_addr0(next)) &&
+           tb_page_addr1(tb) == (tb_page_addr_t)-1 &&
+           tb_page_addr1(next) == (tb_page_addr_t)-1;
+}
+
+static bool aot_branch_backward_next(const TranslationBlock *tb,
+        const TranslationBlock *next, target_ulong target)
+{
+    return option_irq_backedge && option_int_opt == IRQ_CHECK_BLOCK_END &&
+           target <= tb->pc && get_page(target) == get_page(tb->pc) &&
+           aot_branch_same_page(tb, next);
+}
+
 /*
  * Only the forward same-page case already emitted as two native TU edges.
  * Do not change paths which can need their own page or interrupt check.
@@ -3152,18 +3185,9 @@ static void tu_emit_condition(IR2_OPCODE op, IR2_OPND *cond0, IR2_OPND *cond1,
 static bool aot_branch_local_edges(const TranslationBlock *tb,
         const TranslationBlock *next, const TranslationBlock *target)
 {
-    return next && target && tb->s_data->last_ir1_type == IR1_TYPE_BRANCH &&
-           (tb->flags & (HF_CPL_MASK | HF_CS64_MASK)) ==
-               (HF_CPL_MASK | HF_CS64_MASK) && !tb->cs_base &&
-           !(tb_cflags(tb) & (CF_NO_GOTO_TB | CF_USE_ICOUNT | CF_SINGLE_STEP |
-                            CF_NOIRQ | CF_LAST_IO | CF_PCREL)) &&
-           next->pc == tb->pc + tb->size && target->pc > next->pc &&
+    return target && aot_branch_same_page(tb, next) && target->pc > next->pc &&
            get_page(tb->pc) == get_page(target->pc) &&
-           tb_page_addr0(tb) != (tb_page_addr_t)-1 &&
-           get_page(tb_page_addr0(tb)) == get_page(tb_page_addr0(next)) &&
            get_page(tb_page_addr0(tb)) == get_page(tb_page_addr0(target)) &&
-           tb_page_addr1(tb) == (tb_page_addr_t)-1 &&
-           tb_page_addr1(next) == (tb_page_addr_t)-1 &&
            tb_page_addr1(target) == (tb_page_addr_t)-1;
 }
 
@@ -3173,13 +3197,20 @@ static void aot_profile_tu_branch(TranslationBlock *tb, IR2_OPCODE op,
     TRANSLATION_DATA *td = lsenv->tr_data;
     unsigned saved_mask = td->itemp_mask;
     unsigned protected = saved_mask;
+    typeof(tu_data->eflag_opt_data) *flags = &tu_data->eflag_opt_data;
 
-    /* The extra test and the original branch both use these operands. */
+    /* A cold exit may still use the saved arithmetic operands. */
     for (unsigned i = 0; i < latxs_itemp_status_num; ++i) {
         int reg = latxs_itemp_status_default[i].physical_id;
 
         if ((latxs_ir2_opnd_is_gpr(cond0) && cond0->val == reg) ||
-            (latxs_ir2_opnd_is_gpr(cond1) && cond1->val == reg)) {
+            (latxs_ir2_opnd_is_gpr(cond1) && cond1->val == reg) ||
+            (flags->ef_valid &&
+             ((latxs_ir2_opnd_is_gpr(&flags->ef_opnd0) &&
+               flags->ef_opnd0.val == reg) ||
+              (!flags->ef_use_imm &&
+               latxs_ir2_opnd_is_gpr(&flags->ef_opnd1) &&
+               flags->ef_opnd1.val == reg)))) {
             protected |= 1U << i;
         }
     }
@@ -3229,6 +3260,15 @@ void add_tu(IR2_OPCODE jcc_op, IR2_OPND cond0, IR2_OPND cond1, IR2_OPND target_l
 #endif
 
 #ifdef CONFIG_SOFTMMU
+    if (aot_branch_recording && tb->tier_hot &&
+        !latxs_ir2_opnd_is_inv(&cond0) &&
+        !latxs_ir2_opnd_is_inv(&target_label_opnd) &&
+        ir1_is_branch(pir1) &&
+        aot_branch_backward_next(tb, next_tb, ir1_target_addr(pir1)) &&
+        tb_is_adjacent(tb, next_tb)) {
+        /* TARGET may only become local when this owner is saved. */
+        aot_profile_tu_branch(tb, jcc_op, &cond0, &cond1);
+    }
     if (TU_EFLAG_OPT_VALID(tu_data) == 2) {
         if (latxs_ir2_opnd_is_inv(&target_label_opnd)) {
             TU_EFLAG_OPT_RESET(tu_data); /* TARGET cannot execute. */
@@ -6568,6 +6608,39 @@ static int aot_collect_exact_owner(TranslationBlock **group, int group_count,
 }
 
 #ifdef CONFIG_SOFTMMU
+static GHashTable *aot_select_cold_backedges(TranslationBlock **templates,
+                                            unsigned count)
+{
+    GHashTable *cold = NULL;
+
+    for (unsigned i = 0; i < count; i++) {
+        const TranslationBlock *source = templates[i];
+        TranslationBlock *tb = (TranslationBlock *)source->tc.ptr;
+        const TranslationBlock *next = tb->s_data->next_tb[TU_TB_INDEX_NEXT];
+        const TranslationBlock *target = tb->s_data->next_tb[TU_TB_INDEX_TARGET];
+
+        if (!source->aot_branch_profile || !target ||
+            !aot_branch_backward_next(tb, next, target->pc) ||
+            tb_page_addr1(target) != (tb_page_addr_t)-1 ||
+            get_page(tb_page_addr0(tb)) != get_page(tb_page_addr0(target))) {
+            continue;
+        }
+        uint64_t sample = qatomic_read(&source->s_data->aot_branch_sample);
+        uint32_t visits = (uint32_t)(sample >> 32) + AOT_BRANCH_SAMPLE_LIMIT;
+        uint32_t taken = sample;
+
+        if (taken > visits || visits - taken < 1024 ||
+            taken > (visits - taken) / 7) {
+            continue;
+        }
+        if (!cold) {
+            cold = g_hash_table_new(g_direct_hash, g_direct_equal);
+        }
+        g_hash_table_add(cold, tb);
+    }
+    return cold;
+}
+
 /*
  * Split prefixes and CALL/return pairs are indivisible. At other cuts,
  * changing a neighbour must not add or remove anyone else's fallthrough.
@@ -6748,9 +6821,15 @@ bool retranslate_by_tu_owner_cross_page(CPUState *cpu,
 #ifdef CONFIG_SOFTMMU
             layout = aot_select_branch_layout(owner_members, count, members,
                                                member_count);
+            g_autoptr(GHashTable) cold_backedges =
+                aot_select_cold_backedges(owner_members, count);
+            aot_cold_backedges = cold_backedges;
 #endif
             int result = translate_tu_layout(cpu, member_count, members,
                                              layout.branch ? &layout : NULL);
+#ifdef CONFIG_SOFTMMU
+            aot_cold_backedges = NULL;
+#endif
             bool same_bounds = result == TU_TRANSLATE_OK;
 
             for (int i = 0; same_bounds && i < count; i++) {

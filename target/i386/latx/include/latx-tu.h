@@ -24,6 +24,7 @@ typedef struct AOTCalleeFlagPage {
 } AOTCalleeFlagPage;
 
 const AOTCalleeFlagPage *aot_tu_callee_flag_pages(unsigned *count);
+bool latxs_tu_aot_cold_backedge(const TranslationBlock *tb);
 #endif
 /*
  * The reason why MAX_TB_IN_CACHE > MAX_TB_IN_TU is

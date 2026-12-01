@@ -18,10 +18,13 @@ harness = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #define CONFIG_SOFTMMU 1
 #define qatomic_read(p) (*(p))
 #define g_assert assert
+#define g_new0(type, n) ((type *)calloc(n, sizeof(type)))
+#define TBLINK_STUB_DIRECT 1
 #define CF_PCREL 1
 #define INV -1
 #define LISA_LABEL 0
@@ -41,7 +44,7 @@ typedef struct { struct HrasDirectCall *hras_direct_call; bool hras_long_checks;
 typedef struct { TB *curr_tb; TD *tr_ctx; bool allow_tb_link, target_is_indirect,
     target_in_current_tu, hot_conditional_exit; } ExitTBContext;
 typedef struct { bool deferred_tu_cold_exit, emitted_interrupt_check;
-    unsigned hras_check_bits; IR2_OPND interrupt_source, interrupt_target,
+    unsigned hras_check_bits; int tblink_stub_mode; IR2_OPND interrupt_source, interrupt_target,
     hras_check_source, tu_generation_fallback; } ExitTBEmitState;
 typedef struct { unsigned ef_valid, witness; } FlagRecipe;
 static struct { FlagRecipe eflag_opt_data; } tu_storage;
@@ -50,10 +53,11 @@ static struct { FlagRecipe eflag_opt_data; } tu_storage;
 #define TU_EFLAG_OPT_GEN(tu) do { assert((tu)->eflag_opt_data.witness == 42); \
     (tu)->eflag_opt_data.ef_valid = 0; events[count++] = 8; } while (0)
 typedef struct HrasDirectCall { ExitTBContext ctx; ExitTBEmitState state;
-    IR2_OPND cold; int succ_id; bool outlined_check;
+    IR2_OPND cold; int succ_id; bool outlined_check, local_irq;
     IR2_OPND conditional_source; unsigned conditional_bits;
     FlagRecipe cold_flags; } HrasDirectCall;
 static bool in_aot_translate, breakpoint_hit, uses_check = true;
+static bool profiled_cold, adjacent, irq_eligible, direct_eligible;
 static ExitTBContext context;
 static HrasDirectCall descriptor;
 static unsigned count, labels;
@@ -70,6 +74,14 @@ static bool cpu_hit_breakpoint(void) { return breakpoint_hit; }
 static unsigned tb_cflags(TB *tb) { return tb->cflags; }
 static bool ir1_is_branch(IR1_INST *i) { return i->branch; }
 static bool tb_is_in_tb_list(TB *tb) { return tb->member; }
+static bool latxs_tu_aot_cold_backedge(TB *tb) { return profiled_cold; }
+static bool tb_is_adjacent(TB *tb, TB *other) { return adjacent; }
+static bool tu_local_irq_branch_eligible(const ExitTBContext *ctx,
+        IR1_INST *branch, int succ)
+{ return ctx->target_in_current_tu && branch->branch && succ == 1 && irq_eligible; }
+static bool latxs_tr_exit_tb_tu_cold_exit_eligible(const ExitTBContext *ctx,
+        const ExitTBEmitState *state, int succ)
+{ return state->tblink_stub_mode == TBLINK_STUB_DIRECT && direct_eligible; }
 static bool latxs_tr_exit_tb_uses_tu_check(ExitTBContext *ctx)
 { return uses_check && !ctx->target_is_indirect && !ctx->target_in_current_tu; }
 static ExitTBContext latxs_tr_exit_tb_context(IR1_INST *b, int s)
@@ -85,9 +97,11 @@ static void latxs_tr_exit_tb_prepare(ExitTBContext *ctx, ExitTBEmitState *state,
   state->deferred_tu_cold_exit = true; }
 static void latxs_tr_exit_tb_finish(ExitTBContext *ctx, ExitTBEmitState *state,
         IR2_OPND *ptr, ADDR addr, IR1_INST *branch, int succ)
-{ assert(ctx->hot_conditional_exit && ptr->val == 24 && (TB *)addr == ctx->curr_tb);
+{ assert((ctx->hot_conditional_exit || ctx->target_in_current_tu) &&
+         ptr->val == 24 && (TB *)addr == ctx->curr_tb);
   assert(branch->branch && succ == expected_succ && state->deferred_tu_cold_exit);
-  descriptor.state = *state; descriptor.state.deferred_tu_cold_exit = false; }
+  HrasDirectCall *call = ctx->tr_ctx->hras_direct_call;
+  call->state = *state; call->state.deferred_tu_cold_exit = false; }
 '''
 harness += full_tier + "\n"
 harness += extract('bool latxs_tr_generate_hot_conditional_exit(')
@@ -142,6 +156,31 @@ int main(void)
                descriptor.cold_flags.witness == 42);
     }
     }
+    }
+    expected_succ = 1;
+    side.next_tb[0] = &next;
+    context = (ExitTBContext){.curr_tb=&tb, .tr_ctx=&td, .allow_tb_link=true,
+        .target_in_current_tu=true};
+    for (unsigned mask = 0; mask < 16; mask++) {
+        td.hras_direct_call = NULL;
+        profiled_cold = mask & 1;
+        adjacent = mask & 2;
+        irq_eligible = mask & 4;
+        direct_eligible = mask & 8;
+        tu_data->eflag_opt_data = (FlagRecipe){2, 42};
+        count = 0;
+        bool outlined = latxs_tr_generate_hot_conditional_exit(&branch, 1, JCC,
+            (IR2_OPND){8}, (IR2_OPND){9});
+        assert(outlined == (mask == 15));
+        if (!outlined) {
+            assert(!count && !td.hras_direct_call);
+            continue;
+        }
+        HrasDirectCall *cold = td.hras_direct_call;
+        assert(cold && cold->local_irq && !cold->outlined_check);
+        assert(count == 2 && events[1].opcode == JCC && events[1].label == cold->cold.val);
+        assert(cold->cold_flags.ef_valid == 2 && cold->cold_flags.witness == 42);
+        free(cold);
     }
     int positions[16] = {0};
     void *calls[] = {&descriptor};

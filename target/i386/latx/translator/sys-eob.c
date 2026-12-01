@@ -1442,6 +1442,7 @@ typedef struct HrasDirectCall {
     IR2_OPND cold;
     int succ_id;
     bool outlined_check;
+    bool local_irq;
     IR2_OPND conditional_source;
     unsigned conditional_bits;
     typeof(tu_data->eflag_opt_data) cold_flags;
@@ -2280,15 +2281,15 @@ static bool tu_outline_hot_check(const ExitTBContext *ctx,
     return true;
 }
 
-static bool tu_emit_local_irq_branch(const ExitTBContext *ctx,
-        const ExitTBEmitState *state, IR1_INST *branch, int succ_id)
+static bool tu_local_irq_branch_eligible(const ExitTBContext *ctx,
+                                         IR1_INST *branch, int succ_id)
 {
     TranslationBlock *tb = ctx->curr_tb;
 
     /* The caller has already selected the IRQ cold exit. Only a target
      * in the same TU can use a fixed edge instead of a relink slot. */
     if (succ_id != TU_TB_INDEX_TARGET || !ctx->target_in_current_tu ||
-        !state->emitted_interrupt_check || !ir1_is_branch(branch) ||
+        !ir1_is_branch(branch) ||
         !(tb->flags & HF_CS64_MASK) || tb->cs_base ||
         (tb->flags & HF_CPL_MASK) != HF_CPL_MASK) {
         return false;
@@ -2298,15 +2299,27 @@ static bool tu_emit_local_irq_branch(const ExitTBContext *ctx,
     bool aot_backedge = option_tiered && option_irq_backedge &&
         in_aot_translate && option_aot_save && aot_cross_page_tu_enabled() &&
         ir1_target_addr(branch) <= ir1_addr(branch);
-    if (!jit_local && !aot_backedge) {
-        return false;
-    }
+    return jit_local || aot_backedge;
+}
+
+static void tu_emit_fixed_target_branch(TranslationBlock *tb)
+{
     /* TU assembly fixes the B before serialization. Its displacement stays
      * valid when the whole TU moves. The IRQ exit and its relocations are
      * emitted separately, and external edges still use their relink slots. */
     tb->s_data->tu_jmp[TU_TB_INDEX_TARGET] =
         get_current_inst_addr(tb) - (uintptr_t)tb->tc.ptr;
     latxs_append_ir2_opnda(LISA_B, 0);
+}
+
+static bool tu_emit_local_irq_branch(const ExitTBContext *ctx,
+        const ExitTBEmitState *state, IR1_INST *branch, int succ_id)
+{
+    if (!state->emitted_interrupt_check ||
+        !tu_local_irq_branch_eligible(ctx, branch, succ_id)) {
+        return false;
+    }
+    tu_emit_fixed_target_branch(ctx->curr_tb);
     return true;
 }
 #endif
@@ -3123,7 +3136,13 @@ static void latxs_tr_gen_deferred_direct_exit(HrasDirectCall *call,
     }
     tbptr = latxs_ra_alloc_dbt_arg1();
 #ifdef CONFIG_SOFTMMU
-    if (call->outlined_check) {
+    if (call->local_irq) {
+        /* This edge stays within the validated TU. Only an IRQ can exit it. */
+        latxs_tr_exit_tb_prepare_direct_interrupt(&call->ctx, &call->state,
+                branch, call->succ_id);
+        g_assert(call->state.emitted_interrupt_check);
+        tu_emit_fixed_target_branch(tb);
+    } else if (call->outlined_check) {
         if (call->ctx.hot_conditional_exit) {
             ExitTBContext irq_ctx = call->ctx;
             irq_ctx.hot_conditional_exit = false;
@@ -3354,7 +3373,6 @@ bool latxs_tr_generate_hot_conditional_exit(IR1_INST *branch, int succ_id,
     if (!latxs_tu_full_tier(tb) || option_int_opt != IRQ_CHECK_BLOCK_END ||
         !ctx.allow_tb_link || cpu_hit_breakpoint() ||
         (tb_cflags(tb) & CF_PCREL) || ctx.target_is_indirect ||
-        ctx.target_in_current_tu || !latxs_tr_exit_tb_uses_tu_check(&ctx) ||
         !ir1_is_branch(branch) || ctx.tr_ctx->hras_direct_call ||
         ctx.tr_ctx->hras_long_checks || !other ||
         !tb_is_in_tb_list(other)) return false;
@@ -3362,11 +3380,31 @@ bool latxs_tr_generate_hot_conditional_exit(IR1_INST *branch, int succ_id,
     /* Emit only the guest condition here. Its taken edge owns the complete
      * original exit, including IRQ polling, generation validation and repair.
      * The other native edge can fall through without a taken skip branch. */
-    ctx.hot_conditional_exit = true;
-    tbptr = latxs_ra_alloc_dbt_arg1();
-    latxs_tr_exit_tb_prepare(&ctx, &state, &tbptr, (ADDR)tb, branch, succ_id);
-    cold = ctx.tr_ctx->hras_direct_call;
-    g_assert(cold && cold->outlined_check);
+    if (ctx.target_in_current_tu) {
+        state.tblink_stub_mode = TBLINK_STUB_DIRECT;
+        if (!latxs_tu_aot_cold_backedge(tb) || !tb_is_adjacent(tb, other) ||
+            !tu_local_irq_branch_eligible(&ctx, branch, succ_id) ||
+            !latxs_tr_exit_tb_tu_cold_exit_eligible(&ctx, &state, succ_id)) {
+            return false;
+        }
+        cold = g_new0(HrasDirectCall, 1);
+        cold->ctx = ctx;
+        cold->cold = la_new_label();
+        cold->succ_id = succ_id;
+        cold->local_irq = true;
+        ctx.tr_ctx->hras_direct_call = cold;
+        state.deferred_tu_cold_exit = true;
+        tbptr = latxs_ra_alloc_dbt_arg1();
+    } else {
+        if (!latxs_tr_exit_tb_uses_tu_check(&ctx)) {
+            return false;
+        }
+        ctx.hot_conditional_exit = true;
+        tbptr = latxs_ra_alloc_dbt_arg1();
+        latxs_tr_exit_tb_prepare(&ctx, &state, &tbptr, (ADDR)tb, branch, succ_id);
+        cold = ctx.tr_ctx->hras_direct_call;
+        g_assert(cold && cold->outlined_check);
+    }
     cold->conditional_source = la_new_label();
     cold->conditional_bits = latxs_ir2_opnd_is_inv(&cond1) ? 21 : 16;
     if (TU_EFLAG_OPT_VALID(tu_data) == (succ_id ? 2 : 1)) {

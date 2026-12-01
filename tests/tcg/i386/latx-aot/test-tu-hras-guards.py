@@ -638,6 +638,8 @@ static unsigned count;
 static void latxs_append_ir2_opnda(int opcode, int value)
 { assert(opcode == LISA_B && value == 0); count++; cursor++; }
 '''
+local_c += function(eob, 'static bool tu_local_irq_branch_eligible(')
+local_c += function(eob, 'static void tu_emit_fixed_target_branch(')
 local_c += function(eob, 'static bool tu_emit_local_irq_branch(')
 local_c += function(tu, 'static bool tu_hras_local_branches_fit(')
 # The saved instruction must use the same TU-relative address as relocation.

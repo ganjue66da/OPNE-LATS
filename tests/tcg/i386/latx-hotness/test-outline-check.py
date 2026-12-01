@@ -25,6 +25,7 @@ harness = r'''
 #include <string.h>
 #define CONFIG_SOFTMMU 1
 #define qatomic_read(p) (*(p))
+#define g_assert assert
 #define LISA_B 1
 #define g_new0(T, n) ((T *)calloc(n, sizeof(T)))
 typedef uintptr_t ADDR;
@@ -57,6 +58,7 @@ typedef struct HrasDirectCall {
     IR2_OPND cold;
     int succ_id;
     bool outlined_check;
+    bool local_irq;
     FlagRecipe cold_flags;
 } HrasDirectCall;
 static bool in_aot_translate;
@@ -83,6 +85,8 @@ static void latxs_tr_exit_tb_emit_tu_check_stub(const ExitTBContext *ctx,
 }
 static void latxs_ir2_interrupt_set_label(TB *tb, int succ)
 { assert(tb && succ >= 0 && succ < 2); events[count++] = 5; }
+static void tu_emit_fixed_target_branch(TB *tb)
+{ assert(tb); events[count++] = 9; }
 static void latxs_tr_exit_tb_emit_direct_action(const ExitTBContext *ctx,
         const ExitTBEmitState *state, IR2_OPND *ptr, ADDR addr,
         IR1_INST *branch, int succ)
@@ -107,6 +111,17 @@ harness += '\n' + function('void latxs_tr_gen_deferred_direct_exit(')
 harness += r'''
 int main(void)
 {
+    TB local = {0};
+    TRANSLATION_DATA local_td = {0};
+    IR1_INST local_branch = {.branch=true};
+    HrasDirectCall local_call = {.ctx={.tr_ctx=&local_td, .curr_tb=&local,
+        .witness=0x1234}, .state={.saved_next_eip=true}, .cold={1},
+        .succ_id=1, .local_irq=true, .cold_flags={2,42}};
+    local_td.hras_direct_call = &local_call;
+    latxs_tr_gen_deferred_direct_exit(&local_call, &local, &local_branch);
+    /* Flags precede both the IRQ exit and the fixed local continuation. */
+    int local_expected[] = {2, 8, 7, 9, 5, 6};
+    assert(count == 6 && !memcmp(events, local_expected, sizeof(local_expected)));
     for (int aot = 0; aot < 2; aot++) {
     for (int succ = 0; succ < 2; succ++) {
         Side side = {0};
