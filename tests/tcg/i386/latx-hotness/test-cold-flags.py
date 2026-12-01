@@ -11,6 +11,8 @@ root = Path(__file__).resolve().parents[4]
 patterns = (root / 'target/i386/latx/translator/sys-tr-instptn.c').read_text()
 start = patterns.index('static bool tu_defer_next_flags(')
 predicate = patterns[start:patterns.index('\n}', start) + 2]
+start = patterns.index('static bool tu_next_overwrites_flags_safely(')
+predicate += patterns[start:patterns.index('\n}', start) + 2]
 start = patterns.index('static int tu_defer_flag_edge(')
 predicate += patterns[start:patterns.index('\n}', start) + 2]
 source = (root / 'target/i386/latx/optimization/sys-tu.c').read_text()
@@ -33,19 +35,28 @@ harness = r"""
 #define LISA_B 1
 #define LISA_BEQZ 2
 #define LISA_BNEZ 3
+#define __ALL_EFLAGS 63
+enum { X86_INS_NOP, X86_INS_MOV, X86_INS_ADD, X86_INS_SUB, X86_INS_CMP,
+       X86_INS_TEST, X86_INS_AND, X86_INS_OR, X86_INS_XOR, X86_INS_ADC };
+enum { GPR = 1, IMM, MEM };
 typedef int IR2_OPCODE;
 typedef struct { int _type, val; } IR2_OPND;
-typedef struct { unsigned pc, next; } IR1_INST;
+typedef int IR1_OPND;
+typedef struct { unsigned use, def; } IR1_EFLAG_USEDEF;
+typedef struct { unsigned pc, next, opcode, prefix, nr;
+    IR1_OPND operands[2]; IR1_EFLAG_USEDEF flags; } IR1_INST;
 typedef struct TranslationBlock TranslationBlock;
 typedef struct {
     int eflag_use, tu_jmp[2];
     TranslationBlock *next_tb[2];
+    IR1_INST *ir1;
 } TBData;
 struct TranslationBlock {
     unsigned pc;
     TBData *s_data;
     struct { void *ptr; } tc;
     bool member, tier_hot;
+    unsigned icount;
 };
 static struct { TranslationBlock *curr_tb; int ir2_asm_nr; } td;
 static struct { __typeof__(td) *tr_data; } local_env = { &td };
@@ -53,10 +64,12 @@ static struct { __typeof__(td) *tr_data; } local_env = { &td };
 static struct { int flags; } tu;
 #define tu_data (&tu)
 static int option_int_opt;
-static bool adjacent, interrupt_check, cross_page_direct;
+static bool adjacent, interrupt_check, cross_page_direct, profiled_cold;
 static bool aot_branch_recording;
 static struct { TranslationBlock *branch; IR2_OPND cold_label;
     int branch_end; bool emitted; } *aot_branch_layout;
+static bool latxs_tu_aot_cold_backedge(TranslationBlock *tb)
+{ return tb == td.curr_tb && profiled_cold; }
 static bool tb_is_in_tb_list(TranslationBlock *tb) { return tb->member; }
 static bool tb_is_adjacent(TranslationBlock *a, TranslationBlock *b)
 { (void)a; (void)b; return adjacent; }
@@ -65,6 +78,13 @@ static unsigned ir1_addr(IR1_INST *i) { return i->pc; }
 static unsigned ir1_addr_next(IR1_INST *i) { return i->next; }
 static unsigned ir1_target_addr(IR1_INST *i) { return i->pc - 1; }
 static bool ir1_is_branch(IR1_INST *i) { return true; }
+static unsigned ir1_opcode(IR1_INST *i) { return i->opcode; }
+static unsigned ir1_prefix(IR1_INST *i) { return i->prefix; }
+static unsigned ir1_opnd_num(IR1_INST *i) { return i->nr; }
+static IR1_OPND *ir1_get_opnd(IR1_INST *i, unsigned n) { return &i->operands[n]; }
+static bool ir1_opnd_is_gpr(IR1_OPND *o) { return *o == GPR; }
+static bool ir1_opnd_is_imm(IR1_OPND *o) { return *o == IMM; }
+static IR1_EFLAG_USEDEF latxs_ir1_get_tu_eflag_usedef(IR1_INST *i) { return i->flags; }
 static bool latxs_check_interrupt_at_block_end(void) { return interrupt_check; }
 static bool tucp_fast_tu_direct(void) { return cross_page_direct; }
 static bool latxs_ir2_opnd_is_inv(IR2_OPND *o) { return o->_type == IR2_OPND_INV; }
@@ -127,9 +147,9 @@ static void execute(bool taken, int wanted_flags, int wanted_edge)
 int main(void)
 {
     TBData a = {0}, b = {.eflag_use=1}, c = {0};
-    TranslationBlock source = {0x1000, &a, {0}, true};
-    TranslationBlock next = {0x1010, &b, {0}, false};
-    TranslationBlock target = {0x1020, &c, {0}, true};
+    TranslationBlock source = {.pc=0x1000, .s_data=&a, .member=true};
+    TranslationBlock next = {.pc=0x1010, .s_data=&b};
+    TranslationBlock target = {.pc=0x1020, .s_data=&c, .member=true};
     td.curr_tb = &source;
     assert(!tu_defer_next_flags(&source, &next, NULL));
     c.eflag_use = 1;
@@ -198,7 +218,36 @@ int main(void)
        }
       }
     }
-    puts("PASS cold flags: NEXT/TARGET-only materialization, constants, missing TB, IRQ and page guards");
+
+    IR1_INST hot_code[] = {
+        {.opcode=X86_INS_MOV, .nr=2, .operands={GPR, IMM}},
+        {.opcode=X86_INS_CMP, .nr=2, .operands={GPR, IMM}, .flags={0, __ALL_EFLAGS}},
+    };
+    next.icount = 2;
+    b.ir1 = hot_code;
+    target.member = true;
+    adjacent = profiled_cold = true;
+    assert(tu_defer_flag_edge(&source,&next,&target)==2);
+    profiled_cold = false;
+    assert(!tu_defer_flag_edge(&source,&next,&target));
+    profiled_cold = true;
+    adjacent = false;
+    assert(!tu_defer_flag_edge(&source,&next,&target));
+    adjacent = true;
+    hot_code[0].operands[1] = MEM;
+    assert(!tu_defer_flag_edge(&source,&next,&target));
+    hot_code[0].operands[1] = IMM;
+    hot_code[1].operands[1] = MEM;
+    assert(!tu_defer_flag_edge(&source,&next,&target));
+    hot_code[1].operands[1] = IMM;
+    hot_code[1].prefix = 1;
+    assert(!tu_defer_flag_edge(&source,&next,&target));
+    hot_code[1].prefix = 0;
+    hot_code[1].flags.def = 31;
+    assert(!tu_defer_flag_edge(&source,&next,&target));
+    hot_code[1].flags = (IR1_EFLAG_USEDEF){1, __ALL_EFLAGS};
+    assert(!tu_defer_flag_edge(&source,&next,&target));
+    puts("PASS cold flags: both edges, constants, IRQ/page guards, safe local overwrite");
 }
 """
 with tempfile.TemporaryDirectory(prefix='cold-flags-') as tmp:

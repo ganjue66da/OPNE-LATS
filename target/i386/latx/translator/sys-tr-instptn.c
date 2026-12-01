@@ -76,6 +76,53 @@ static bool tu_defer_next_flags(TranslationBlock *tb,
 #endif
 }
 
+#ifdef CONFIG_SOFTMMU
+/* The entry summary also covers paths which may fault before overwriting
+ * flags. For a newly deferred local edge, prove the overwrite in a straight
+ * line of nonfaulting integer instructions in the actual NEXT member. */
+static bool tu_next_overwrites_flags_safely(const TranslationBlock *next)
+{
+    IR1_INST *ir1 = next->s_data->ir1;
+
+    for (unsigned i = 0; i < next->icount; i++, ir1++) {
+        if (ir1_prefix(ir1)) {
+            return false;
+        }
+        switch (ir1_opcode(ir1)) {
+        case X86_INS_NOP:
+            continue;
+        case X86_INS_MOV:
+        case X86_INS_ADD:
+        case X86_INS_SUB:
+        case X86_INS_CMP:
+        case X86_INS_TEST:
+        case X86_INS_AND:
+        case X86_INS_OR:
+        case X86_INS_XOR:
+            break;
+        default:
+            return false;
+        }
+        for (unsigned op = 0; op < ir1_opnd_num(ir1); op++) {
+            IR1_OPND *operand = ir1_get_opnd(ir1, op);
+
+            if (!ir1_opnd_is_gpr(operand) && !ir1_opnd_is_imm(operand)) {
+                return false;
+            }
+        }
+        IR1_EFLAG_USEDEF flags = latxs_ir1_get_tu_eflag_usedef(ir1);
+
+        if (flags.use) {
+            return false;
+        }
+        if (flags.def == __ALL_EFLAGS) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 /* Defer materialization to exactly the successor that can consume flags.
  * Existing patterns support NEXT recipes; system hot regions also have live
  * cold TARGET exits while their native NEXT path overwrites all flags. */
@@ -85,9 +132,17 @@ static int tu_defer_flag_edge(TranslationBlock *tb,
 {
     if (tu_defer_next_flags(tb, next, target)) return 1;
 #ifdef CONFIG_SOFTMMU
-    if (next && tb_is_in_tb_list(next) && !next->s_data->eflag_use &&
-        (!target || (target->s_data->eflag_use &&
-                     !tb_is_in_tb_list(target)))) return 2;
+    if (next && tb_is_in_tb_list(next) && !next->s_data->eflag_use) {
+        if (!target) {
+            return 2;
+        }
+        if (target->s_data->eflag_use &&
+            (!tb_is_in_tb_list(target) ||
+             (latxs_tu_aot_cold_backedge(tb) && tb_is_adjacent(tb, next) &&
+              tu_next_overwrites_flags_safely(next)))) {
+            return 2;
+        }
+    }
 #endif
     return 0;
 }
