@@ -480,7 +480,7 @@ range_c = r'''
 #include <stdlib.h>
 typedef int IR2_OPCODE;
 enum { LISA_LABEL, LISA_X86_INST, LISA_TU_SPLIT, LISA_PROFILE,
-       LISA_BEQ, LISA_BNE, LISA_ADD_D, LISA_BLT, LISA_BGE };
+       LISA_BEQ, LISA_BNE, LISA_ADD_D, LISA_BLT, LISA_BGE, LISA_BEQZ, LISA_BNEZ };
 static unsigned option_irq_outline;
 typedef struct { int id; bool is_label; } IR2_OPND;
 typedef struct { IR2_OPCODE opcode; IR2_OPND target; } IR2_INST;
@@ -509,6 +509,7 @@ static bool latxs_hras_direct_checks_fit(uint32_t count, void *const *calls,
 static int preflight(int target, bool has_inline_hras_call)
 {
     TRANSLATION_DATA *td = &data;
+    bool aot_call_outline = false;
     int *label_pos = malloc(2 * sizeof(int));
     int *label_pos_id = calloc(2, sizeof(int));
     assert(label_pos && label_pos_id);
@@ -538,23 +539,23 @@ int main(void)
         int opcode = checked_opcodes[which];
         instructions[5].opcode = opcode;
         positions[1] = 1 + 32767;
-        assert(tu_hras_njc_branches_fit(positions));
+        assert(tu_hras_njc_branches_fit(positions, false));
         positions[1]++;
-        assert(!tu_hras_njc_branches_fit(positions));
+        assert(!tu_hras_njc_branches_fit(positions, false));
         /* The first member of a 1024-CALL inline TU can reach this far. */
         positions[1] = 60000;
-        assert(!tu_hras_njc_branches_fit(positions));
+        assert(!tu_hras_njc_branches_fit(positions, false));
         /* An uninserted label retains the existing TU handling. */
         positions[1] = -1;
-        assert(tu_hras_njc_branches_fit(positions));
+        assert(tu_hras_njc_branches_fit(positions, false));
     }
     for (int i = 0; i < 32769; i++) instructions[i].opcode = LISA_ADD_D;
     data.ir2_cur_nr = 32770;
     instructions[32769] = (IR2_INST){ LISA_BNE, { 1, true } };
     positions[1] = 0;
-    assert(!tu_hras_njc_branches_fit(positions));
+    assert(!tu_hras_njc_branches_fit(positions, false));
     positions[1] = 1;
-    assert(tu_hras_njc_branches_fit(positions));
+    assert(tu_hras_njc_branches_fit(positions, false));
     /* A direct CALL must get its existing long-form retry first. */
     data.ir2_cur_nr = 1;
     instructions[0] = (IR2_INST){ LISA_BNE, { 1, true } };

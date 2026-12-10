@@ -90,6 +90,7 @@ static HotProfiler *profiler;
 static bool fork_child;
 static bool counter_enabled;
 static bool counter_fast_select;
+bool latxs_hot_exact_timing;
 static bool trace_samples;
 static bool trace_candidates;
 static uint32_t counter_quantum = LATX_HOT_COUNTER_QUANTUM;
@@ -461,7 +462,8 @@ static void hot_tick(void *opaque)
      * profiler requests; architectural IRQ checks are unchanged. */
     CPUX86State *env = s->cpu->env_ptr;
     if ((qatomic_read(&env->hflags) & HF_CPL_MASK) == HF_CPL_MASK &&
-        (run & HOT_STATE_MASK) == HOT_RUNNING &&
+        (latxs_hot_exact_timing ? (run & HOT_STATE_MASK) == HOT_RUNNING :
+                                  !(run & HOT_REQUESTED)) &&
         qatomic_cmpxchg(&s->run, run, run | HOT_REQUESTED) == run) {
         /*
          * The vCPU may return naturally just before the translation-chain exit request. The request
@@ -527,6 +529,7 @@ void latxs_hot_init(CPUState *cpu)
             counter_quantum = LATX_HOT_COUNTER_QUANTUM;
         }
         counter_enabled = option_tiered && hot_option("LATS_HOT_COUNTER", 1, 1);
+        latxs_hot_exact_timing = hot_option("LATS_HOT_EXACT_TIMING", 1, 1);
         counter_fast_select = hot_option("LATS_HOT_FAST_SELECT", 1, 1);
         p->policy = (LatxHotPolicy)LATX_HOT_POLICY_DEFAULT;
         p->policy.min_heat_ns = LATX_HOT_SAMPLE_NS *
@@ -608,6 +611,9 @@ void latxs_hot_enter(CPUState *cpu)
     HotProfiler *p = qatomic_read(&profiler);
     uint64_t seq = qatomic_read(&s->run);
 
+    if (!latxs_hot_exact_timing) {
+        return;
+    }
     s->generation = qatomic_read(&p->generation);
     qatomic_store_release(&s->run, (seq + HOT_SEQ_STEP) | HOT_RUNNING);
 }
@@ -615,8 +621,12 @@ void latxs_hot_enter(CPUState *cpu)
 bool latxs_hot_leave(CPUState *cpu)
 {
     struct LatxHotCPU *s = latxs_hot_state(cpu);
+    HotProfiler *p = qatomic_read(&profiler);
     uint64_t seq = qatomic_read(&s->run) & ~HOT_STATE_MASK;
 
+    if (!latxs_hot_exact_timing && p) {
+        s->generation = qatomic_read(&p->generation);
+    }
     return qatomic_xchg(&s->run, seq) & HOT_REQUESTED;
 }
 

@@ -95,6 +95,7 @@ typedef struct TierStats {
     uint64_t admission_batches, admission_queued_batches;
     uint64_t admission_candidates, admission_merged, admission_duplicates;
     uint64_t admission_coord_stalls;
+    uint64_t aot_tb_promotions;
 } TierStats;
 
 /* Admissions own copied recipes, never dereferenceable old TB pointers. */
@@ -180,7 +181,8 @@ void latxs_tier_report(void)
             " admission_ns=%" PRIu64 " admission_rendezvous_ns=%" PRIu64
             " admission_batches=%" PRIu64 " admission_queued_batches=%" PRIu64
             " admission_candidates=%" PRIu64 " admission_merged=%" PRIu64
-            " admission_duplicates=%" PRIu64 " admission_coord_stalls=%" PRIu64 "\n",
+            " admission_duplicates=%" PRIu64 " admission_coord_stalls=%" PRIu64
+            " aot_tb_promotions=%" PRIu64 "\n",
             s.tb_compiles, s.tb_insns, s.tb_bytes, s.tb_ns,
             s.tu_compiles, s.tu_members, s.tu_insns, s.tu_bytes, s.tu_ns,
             s.static_tus, s.static_members,
@@ -197,7 +199,8 @@ void latxs_tier_report(void)
             s.admission_wait_ns, s.admission_ns, s.admission_rendezvous_ns,
             s.admission_batches, s.admission_queued_batches,
             s.admission_candidates, s.admission_merged,
-            s.admission_duplicates, s.admission_coord_stalls);
+            s.admission_duplicates, s.admission_coord_stalls,
+            s.aot_tb_promotions);
 }
 
 static unsigned tier_env_ns(const char *name, unsigned fallback, unsigned max)
@@ -441,8 +444,7 @@ static void tier_admit_batch(const HotBatch *result, uint64_t now)
                 tb_page_addr0(live[j]), tb_page_addr1(live[j]));
             if (valid) {
                 a.quicktrans_members += live[j]->quicktrans;
-                a.aot_hot_members += b->optimized &&
-                                     (live[j]->bool_flags & IS_AOT_TB);
+                a.aot_hot_members += (live[j]->bool_flags & IS_AOT_TB) != 0;
                 bool owner_local = tb_is_lookup_private(live[j]);
                 a.owner_local_members += owner_local;
                 a.members[j] = (LatxsHotMember) {
@@ -601,6 +603,19 @@ bool latxs_tier_ready(uint64_t now_ns, uint32_t budget_ns)
     bool ready = tier_budget_ready(now_ns, budget_ns);
     qemu_mutex_unlock(&tier_lock);
     return ready;
+}
+
+/* Keep the ordinary on-disk TB format. Only the live cache may be upgraded. */
+bool latxs_tier_aot_tb_enabled(void)
+{
+    return option_tiered && option_sys_aot && option_aot_load &&
+           !option_aot_save && !option_aot_hot && !aot_tu_requested() &&
+           !option_llvm_aot;
+}
+
+bool latxs_tier_aot_tb_pending(void)
+{
+    return qatomic_read(&admission_count) && latxs_tier_aot_tb_enabled();
 }
 
 bool latxs_tier_pending(void)
@@ -832,7 +847,13 @@ void latxs_tier_promoted(const TranslationBlock *tb,
     tier_stats.promoted += success;
     if (success) {
         tier_stats.qt_promoted_members += recipe->quicktrans_members;
-        tier_stats.aot_hot_promotions += recipe->aot_hot_members != 0;
+        if (recipe->aot_hot_members) {
+            if (latxs_tier_aot_tb_enabled()) {
+                tier_stats.aot_tb_promotions++;
+            } else {
+                tier_stats.aot_hot_promotions++;
+            }
+        }
     }
     tier_stats.fallback += !success;
     tier_stats.promotion_ns += ns;

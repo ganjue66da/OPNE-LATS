@@ -10,6 +10,7 @@ static inline struct LatxHotCPU *latxs_hot_state(CPUState *cpu)
 }
 
 bool latxs_hot_counter_enabled(void);
+extern bool latxs_hot_exact_timing;
 uint32_t latxs_hot_counter_quantum(void);
 void latxs_hot_init(CPUState *cpu);
 void latxs_hot_destroy(CPUState *cpu);

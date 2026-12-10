@@ -34,6 +34,8 @@ void latxs_tier_select(CPUState *cpu, const LatxHotResult *result,
                        uint32_t budget_ns);
 bool latxs_tier_ready(uint64_t now_ns, uint32_t budget_ns);
 bool latxs_tier_pending(void);
+bool latxs_tier_aot_tb_enabled(void);
+bool latxs_tier_aot_tb_pending(void);
 void latxs_tier_drain_fast(CPUState *cpu, uint64_t now);
 /* Normal LAT cpu_exec loop only: last_tb cleared, RCU/running state active. */
 void latxs_tier_run_pending(CPUState *cpu);
@@ -53,7 +55,11 @@ void latxs_tier_promoted(const TranslationBlock *tb,
 static inline bool latxs_tier_can_promote(const TranslationBlock *tb)
 {
     if (tb->bool_flags & IS_AOT_TB) {
-        return tb_is_tu(tb) && latxs_tu_full_tier(tb) &&
+        if (!tb_is_tu(tb)) {
+            return latxs_tier_aot_tb_enabled() && !tb_is_lookup_private(tb) &&
+                !(tb_cflags(tb) & (CF_INVALID | CF_NO_ACTIVE));
+        }
+        return latxs_tu_full_tier(tb) &&
             (!tb_is_lookup_private(tb) ||
              !TB_TU_PAGES(tb) || !TB_TU_PAGES(tb)->native);
     }

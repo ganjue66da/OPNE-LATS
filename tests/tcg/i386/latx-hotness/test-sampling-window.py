@@ -57,6 +57,7 @@ typedef struct {
     struct { uint64_t requests; } stats;
 } HotProfiler;
 static HotProfiler storage, *profiler = &storage;
+static bool latxs_hot_exact_timing = true;
 static struct LatxHotCPU *latxs_hot_state(CPUState *cpu) { return &cpu->state; }
 static int64_t qemu_clock_get_ns(int clock) { return 1000000000; }
 static void qemu_mutex_lock(int *lock) { }

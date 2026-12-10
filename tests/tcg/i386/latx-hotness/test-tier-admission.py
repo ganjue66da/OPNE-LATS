@@ -78,6 +78,7 @@ typedef union { void *host_ptr; } run_on_cpu_data;
 #define qatomic_inc(p) (++*(p))
 #define qatomic_dec(p) (--*(p))
 #define CF_INVALID 1u
+#define CF_NO_ACTIVE 2u
 static int tier_lock, work_pending;
 static HotBatch *pending_work, *staged_head, *staged_tail;
 static unsigned staged_count;
@@ -137,6 +138,9 @@ static bool latxs_tu_full_tier(const TranslationBlock *t)
 { return t->tier_hot || t->tier_aot_cold; }
 static bool tb_is_lookup_private(const TranslationBlock *t)
 { return t->private_member; }
+static bool tb_aot_profile;
+static bool latxs_tier_aot_tb_enabled(void) { return tb_aot_profile; }
+static unsigned tb_cflags(const TranslationBlock *t) { return t->cflags; }
 """ + header[header.index('static inline bool latxs_tier_can_promote('):
              header.index('\nvoid latxs_tier_sample(')] + r"""
 static bool resolve_stale;
@@ -162,7 +166,6 @@ static uint64_t latx_hot_code_hash(const void *a, const void *b,
 static void *qemu_ram_addr_to_host(uint64_t phys) { return (void *)(uintptr_t)phys; }
 static void qemu_thread_jit_write(void) { }
 static void qemu_thread_jit_execute(void) { }
-static unsigned tb_cflags(const TranslationBlock *t) { return t->cflags; }
 static uint64_t tb_page_addr0(const TranslationBlock *t) { return t->page0; }
 static uint64_t tb_page_addr1(const TranslationBlock *t) { return t->page1; }
 static void tb_phys_invalidate_for_promotion(TranslationBlock *t)
@@ -299,7 +302,21 @@ int main(void)
     admission_count=1; admit();
     assert(tier_stats.expired==1 && tier_stats.admitted==1);
     assert(admission_count==1 && compile_account.spent_ns==100);
-    /* A warm cache entry is eligible only if marked supplemental or hot.
+    /* Ordinary AOT TBs can only replace active canonical entries in the
+     * read-only TB profile. The existing promotion removes them before
+     * publishing the recipe, preserving the source for accounting. */
+    reset(); tb.bool_flags=IS_AOT_TB; tb.quicktrans=false;
+    assert(!latxs_tier_can_promote(&tb));
+    tb_aot_profile=true;
+    assert(latxs_tier_can_promote(&tb));
+    tb.cflags=CF_NO_ACTIVE; assert(!latxs_tier_can_promote(&tb));
+    tb.cflags=CF_INVALID; assert(!latxs_tier_can_promote(&tb));
+    tb.cflags=0; tb.private_member=true; assert(!latxs_tier_can_promote(&tb));
+    tb.private_member=false; admit();
+    assert(admission_count==1 && invalidated==1);
+    assert(admissions[0].aot_hot_members==1 && !admissions[0].quicktrans_members);
+    tb_aot_profile=false;
+    /* A warm TU cache entry is eligible only if marked supplemental or hot.
      * Only resolved owner members can form a promotion. Native LLVM local
      * entries require their existing native owner and cannot be promoted. */
     reset(); tb.bool_flags=IS_AOT_TB|IS_TU_TB;

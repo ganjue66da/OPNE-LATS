@@ -858,6 +858,14 @@ static bool latx_aot_retry_live_tu(const TranslationBlock *tb, uint32_t flags)
            !(tb->bool_flags & IS_AOT_TB) && aot_user_can_replace_live_tb();
 }
 
+/* Promotion removes the live TB before publishing its recipe. Let the
+ * dispatcher consume that recipe before the ordinary loader can put the
+ * same saved TB back. Other AOT loads keep their original fast path. */
+static bool latx_aot_tb_promotion_pending(uint32_t flags)
+{
+    return (flags & HF_CPL_MASK) == HF_CPL_MASK && latxs_tier_aot_tb_pending();
+}
+
 static bool latx_aot_native_jump_target(const TranslationBlock *tb)
 {
     return tb && aot_tu_enabled() && hamt_enabled() && hamt_mode_dmw() &&
@@ -938,6 +946,7 @@ static const void *latx_helper_lookup_tb_hashtable_impl(void *_env,
     /* The main dispatcher handles bounded hot cache lookups on a miss. */
     if ((!tb || latx_aot_retry_live_tu(tb, flags)) &&
         (!aot_hot_tu_lookup_enabled() || (flags & HF_CPL_MASK) != HF_CPL_MASK) &&
+        !latx_aot_tb_promotion_pending(flags) &&
         QTAILQ_EMPTY(&cpu->breakpoints) &&
         !(env->hflags & HF_FORCE_TB_MODE) &&
         !(cflags & (CF_INVALID | CF_NO_ACTIVE | CF_SINGLE_STEP | CF_USE_ICOUNT))) {
@@ -1646,7 +1655,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit,
     } else if (qemu_tcg_mode_2_lat()) {
         latxs_before_exec_tb(cpu, itb);
 #ifdef CONFIG_SOFTMMU
-        if (unlikely(latxs_hot_state(cpu))) {
+        if (unlikely(latxs_hot_state(cpu) && latxs_hot_exact_timing)) {
             latxs_hot_enter(cpu);
         }
 #endif
@@ -2591,7 +2600,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             bool hot_aot_lookup = (flags & HF_CPL_MASK) == HF_CPL_MASK &&
                                      aot_hot_tu_lookup_enabled();
             retry_aot |= latx_aot_retry_live_tu(tb, flags);
-            bool first_aot = retry_aot &&
+            bool defer_tb_aot = retry_aot &&
+                latx_aot_tb_promotion_pending(flags);
+            bool first_aot = retry_aot && !defer_tb_aot &&
                 (!hot_aot_lookup ||
                  (aot_hot_first_lookup_enabled && aot_user_file_loaded()));
 #else
@@ -2642,6 +2653,14 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                         }
                         latxs_hot_aot_lookup_done(cpu,
                             tb && (tb->bool_flags & IS_AOT_TB), false);
+                    }
+                }
+                if (!tb && defer_tb_aot && !(flags & HF_FORCE_TB_MODE)) {
+                    TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
+                                                        flags, cflags, lsenv);
+                    if (loaded && loaded->pc == pc && loaded->cs_base == cs_base &&
+                        loaded->flags == flags && tb_cflags(loaded) == cflags) {
+                        tb = loaded;
                     }
                 }
 #endif

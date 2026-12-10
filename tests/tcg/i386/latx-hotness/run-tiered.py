@@ -314,6 +314,8 @@ def main():
     parser.add_argument('--reload', action='store_true')
     parser.add_argument('--native-reload', action='store_true',
                         help='require read-only execution of saved host code')
+    parser.add_argument('--tb-cache-reload', action='store_true',
+                        help='require read-only TB execution and online promotion')
     parser.add_argument('--layout-reload', action='store_true',
                         help='require read-only hot AOT layout reuse')
     parser.add_argument('--reject-cache', action='store_true',
@@ -339,21 +341,25 @@ def main():
     parser.add_argument('--qemu-arg', action='append', default=[],
                         help='append a QEMU command-line option')
     args = parser.parse_args()
-    read_only = args.native_reload or args.layout_reload or args.reject_cache
+    reload_checks = (args.native_reload, args.layout_reload,
+                     args.tb_cache_reload, args.reject_cache)
+    read_only = any(reload_checks)
     if (args.check_native_phases or args.check_supplemental) and not args.native_reload:
         parser.error('phase and supplemental checks require --native-reload')
-    if args.native_reload and args.layout_reload:
+    if sum(reload_checks) > 1:
         parser.error('choose one read-only reload mode')
-    if read_only and (args.mode != 'tiered' or args.aot != 'hot' or not args.cache):
-        parser.error('read-only AOT needs tiered mode and a hot cache')
-    if args.reject_cache and (args.layout_reload or args.native_reload or args.reload or
-                              args.budget_ns == 0):
+    cache_kind = 'all' if args.tb_cache_reload else 'hot'
+    if read_only and (args.mode != 'tiered' or args.aot != cache_kind or not args.cache):
+        parser.error(f'read-only AOT needs --mode tiered --aot {cache_kind} --cache')
+    if args.reject_cache and (args.reload or args.budget_ns == 0):
         parser.error('--reject-cache needs a JIT fallback run')
+    if args.tb_cache_reload and args.budget_ns == 0:
+        parser.error('--tb-cache-reload needs a promotion budget')
     if args.aot_lookup_budget_ns is not None and (
             not (read_only or args.reload) or
             not 0 <= args.aot_lookup_budget_ns <= 100000000):
         parser.error('--aot-lookup-budget-ns requires AOT reload and 0..100000000')
-    args.reload |= args.layout_reload or args.native_reload
+    args.reload |= read_only and not args.reject_cache
     if args.no_aot_load and (read_only or args.reload or args.aot == 'off'):
         parser.error('--no-aot-load needs a recording run')
     if args.quicktrans and args.ras and args.mode != 'tiered':
@@ -392,7 +398,8 @@ def main():
         env['LATS_AOT_PERF'] = '1'
     if read_only:
         cache_before = cache_snapshot(cache)
-        assert 'hot/sys-aot-user' in cache_before
+        user_cache = 'sys-aot-user' if args.tb_cache_reload else 'hot/sys-aot-user'
+        assert user_cache in cache_before
     if args.quicktrans:
         env.update(LATS_FP_METADATA='0', LATS_FP_ADAPTIVE='0',
                    LATS_FP_ENV_PAIR='0')
@@ -409,7 +416,7 @@ def main():
     if args.aot_lookup_budget_ns is not None:
         env['LATS_AOT_LOOKUP_BUDGET_NS'] = str(args.aot_lookup_budget_ns)
     tumode = ('off' if args.aot == 'off' else 'aot') if args.mode == 'tb' else (
-        'jit' if args.aot == 'off' else 'both')
+        'jit' if args.aot == 'off' or args.tb_cache_reload else 'both')
     options = ('select,hamt=1,lasx=off,fast_masked_v=off,'
                f'rastoptp={"on" if args.ras else "off"},intopt={args.intopt},'
                f'tumode={tumode},'
@@ -473,6 +480,10 @@ def main():
         assert counts['tu_compiles'] == 0
     elif args.mode == 'tu':
         assert counts['tu_compiles'] > 0 and counts['promoted'] == 0
+    elif args.tb_cache_reload:
+        assert counts['aot_samples'] > 0 and counts['aot_tb_promotions'] > 0
+        assert counts['promoted_samples'] > 0
+        assert counts['aot_layout_compiles'] == counts['aot_layout_samples'] == 0
     elif args.layout_reload or args.native_reload:
         if args.aot_lookup_budget_ns == 0:
             # A valid file stays unchanged when budget skips force JIT only.
