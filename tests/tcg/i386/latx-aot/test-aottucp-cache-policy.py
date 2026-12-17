@@ -34,7 +34,7 @@ read_tail = function("aot_tail *get_aot_tail(").replace(
 codegen = (function("static uint32_t get_aot_tu_codegen_flags(")
            if "static uint32_t get_aot_tu_codegen_flags(" in source else "")
 defines = "\n".join(re.findall(r"^#define .*", source, re.M))
-options = sorted(set(re.findall(r"\boption_\w+", flags + integrity + codegen)) |
+options = sorted(set(re.findall(r"\boption_\w+", flags + integrity + codegen + save_tail)) |
                  {"option_aot_cross_page_tu", "option_pcid_asid"})
 prefix = r'''
 #define _POSIX_C_SOURCE 200809L
@@ -45,6 +45,8 @@ prefix = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "tcg/tcg-split-tb.h"
+int split_tb_base_stat;
 typedef uint64_t uint64;
 #define AOT_USER 2
 #define AOT_CORE 1
@@ -76,6 +78,7 @@ typedef struct aot_tail {
 static aot_tail saved;
 static FILE *out_tb_file;
 static aot_tail *read_disk_tail(int fd);
+static bool aot_save_entry_index(int pages) { (void)pages; return true; }
 #define LATX_JMP_CACHE_HASH_PAGE 0
 #define LATX_JMP_CACHE_HASH_FULL 1
 #define LATX_JMP_CACHE_HASH_LINE 2
@@ -94,6 +97,19 @@ static aot_tail *get_aot_tail(int fd) {
 main = r'''
 int main(void) {
     strcpy(saved.aot_version, AOT_VERSION);
+    if (HAVE_TU) {
+        option_tu_mode = LATX_TU_MODE_AOT;
+        option_sys_aot = 1;
+        option_aot_cross_page_tu = 1;
+        assert(get_aot_tu_codegen_flags(AOT_USER) & AOT_CALL_FLAGS_CODEGEN);
+        assert(!(get_aot_tu_codegen_flags(AOT_CORE) &
+                 AOT_CALL_FLAGS_CODEGEN));
+        option_aot_cross_page_tu = 0;
+        assert(!(get_aot_tu_codegen_flags(AOT_USER) &
+                 AOT_CALL_FLAGS_CODEGEN));
+        option_tu_mode = 0;
+        option_aot_cross_page_tu = 1;
+    }
     for (int mode = AOT_CORE; mode <= AOT_USER; mode++) {
         for (int before = 0; before <= 3; before++) {
             option_int_opt = before;
@@ -164,6 +180,22 @@ int main(void) {
         }
     }
     option_pcid_cache = 0;
+    /* Both core and user code embed the mapped TB pointer convention. */
+    option_split_tb = 1;
+    for (int mode = AOT_CORE; mode <= AOT_USER; mode++) {
+        for (int before = 0; before <= 1; before++) {
+            split_tb_base_stat = before;
+            out_tb_file = tmpfile();
+            assert(out_tb_file && save_aot_tail(1, 1, mode));
+            assert(fflush(out_tb_file) == 0);
+            int fd = fileno(out_tb_file);
+            assert(test_integrity(fd, mode));
+            split_tb_base_stat = !before;
+            assert(!test_integrity(fd, mode));
+            fclose(out_tb_file);
+        }
+    }
+    split_tb_base_stat = option_split_tb = 0;
     /* Changing the IRQ layout changes only saved user TU code. */
     option_rastoptp = 0;
     for (int tu = 0; tu <= 1; tu++) {
@@ -329,16 +361,20 @@ with tempfile.TemporaryDirectory(prefix="aottucp-policy-") as directory:
     test = path / "test.c"
     test.write_text(prefix + defines + "\n" +
                     "\n".join(f"static int {name};" for name in options) +
-                    "\n" + codegen + flags + read_tail + save_tail + integrity + main)
+                    "\nstatic bool aot_tu_call_flags_enabled(void)\n"
+                    "{ return aot_tu_enabled() && option_aot_cross_page_tu; }\n" +
+                    codegen + flags + read_tail + save_tail + integrity + main)
     for enabled in (0, 1):
         command = shlex.split(os.environ.get("CC", "cc"))
-        command += ["-std=c11", f"-DHAVE_TU={enabled}"]
+        command += ["-std=c11", f"-DHAVE_TU={enabled}",
+                    "-I", str(root / "include")]
         if enabled:
             command += ["-DCONFIG_LATX_TU"]
         subprocess.run(command + [str(test), "-o", str(path / "test")],
                        check=True)
         subprocess.run([str(path / "test")], check=True, capture_output=True)
         print(f"PASS: pcidasid saved core/user tail identity; TU={enabled}")
+        print(f"PASS: core/user TB pointer convention identity; TU={enabled}")
         print("PASS: aottucp transitions, legacy rejection, scope; "
               f"TU={enabled}")
         print(f"PASS: TB/TU fast/gen identity and legacy policy; TU={enabled}")

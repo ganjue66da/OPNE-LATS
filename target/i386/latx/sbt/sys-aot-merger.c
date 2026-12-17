@@ -22,6 +22,8 @@ static void aot_free_file_rcu(AOTPublishedFile *file)
 {
     munmap(file->tb_ptr, file->size);
     free(file->hash_table);
+    g_free(file->direct_index.entries);
+    g_free(file->direct_index.bucket);
     free(file);
 }
 
@@ -52,7 +54,7 @@ static bool aot_merge_and_publish(const char *name, uint32_t mode,
                                   AOTPublishedFile **published,
                                   bool *reload_pending, bool refresh)
 {
-    int merged_count = aot_merge_all(name, mode);
+    int merged_count = option_aot_save ? aot_merge_all(name, mode) : 0;
     bool deferred = merged_count == -3;
     AOTPublishedFile *old_file = qatomic_rcu_read(published);
 
@@ -63,6 +65,10 @@ static bool aot_merge_and_publish(const char *name, uint32_t mode,
     if (merged_count == -3) {
         /* Still allow the existing base to be published on first startup. */
         merged_count = 0;
+    }
+    /* Publishing a written file cannot override the load option. */
+    if (!option_aot_load) {
+        return deferred || merged_count > 0;
     }
     if (refresh && aot_cross_page_tu_enabled() && (mode & AOT_USER)) {
         *reload_pending = true;
@@ -83,7 +89,6 @@ static bool aot_merge_and_publish(const char *name, uint32_t mode,
             return *reload_pending;
         }
         qatomic_rcu_set(published, file);
-        option_aot_load = 1;
         *reload_pending = false;
         if (old_file) {
             aot_defer_free_file(old_file);

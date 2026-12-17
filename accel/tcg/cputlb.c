@@ -133,19 +133,50 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
     desc->window_max_entries = max_entries;
 }
 
-static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+static inline uint64_t tb_jmp_cache_page_bucket(vaddr page)
+{
+    return UINT64_C(1) << (tb_jmp_cache_hash_page(page) >> TB_JMP_PAGE_BITS);
+}
+
+static void tb_jmp_cache_clear_range(CPUState *cpu, vaddr addr, vaddr pages)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
+    uint64_t buckets;
 
+    /* Mapping invalidation has expired the inactive PCID banks already.
+     * Each expired bank will clear its entries before being reused. */
     if (option_soft_ras && !option_rastoptp) {
         latxs_flush_soft_ras(cpu);
     }
-
     if (unlikely(!jc)) {
         return;
     }
 
-    tb_jmp_cache_flush_page(cpu, page_addr);
+    buckets = tb_jmp_cache_page_bucket(addr - TARGET_PAGE_SIZE);
+    for (vaddr i = 0; i < pages; i++) {
+        vaddr page = addr + i * TARGET_PAGE_SIZE;
+
+        buckets |= tb_jmp_cache_page_bucket(page);
+#ifdef CONFIG_LATX_TU
+        if (jc->deps && jc->deps->used) {
+            unsigned int slot = tb_jmp_cache_dep_slot(page);
+
+            buckets |= jc->deps->buckets[slot];
+            /* All buckets registered in this slot are about to be cleared. */
+            jc->deps->buckets[slot] = 0;
+        }
+#endif
+    }
+
+    trace_tb_jmp_cache_flush_mapping(cpu->cpu_index, addr,
+                                     pages * TARGET_PAGE_SIZE, buckets);
+    if (buckets == UINT64_MAX) {
+        tb_jmp_cache_flush_current(cpu);
+    } else {
+        for (; buckets; buckets &= buckets - 1) {
+            tb_jmp_cache_flush_bucket_current(cpu, ctz64(buckets));
+        }
+    }
 }
 
 /**
@@ -551,37 +582,12 @@ void latx_pcid_jump_flush(CPUState *cpu)
                     cache->bank[i].epoch != cache->epoch)) {
             continue;
         }
+        tb_jmp_cache_reset_deps(cpu, jc);
         memset(jc->array, 0, latx_jmp_cache_size() * sizeof(jc->array[0]));
         njc = cache->bank[i].njc;
         if (njc) {
             memset(njc->array, 0,
                    latx_jmp_cache_size() * sizeof(njc->array[0]));
-        }
-    }
-}
-
-void latx_pcid_jump_flush_page(CPUState *cpu, vaddr pc)
-{
-    struct LatxPcidCaches *cache = qatomic_rcu_read(&cpu->latx_pcid_caches);
-    unsigned first = tb_jmp_cache_hash_page(pc);
-    unsigned nfirst = latx_njc_hash_page(cpu, pc);
-
-    if (!cache) {
-        return;
-    }
-    for (unsigned i = 0; i < ARRAY_SIZE(cache->bank); i++) {
-        CPUJumpCache *jc = qatomic_rcu_read(&cache->bank[i].jc);
-        LatxNJC *njc;
-
-        if (!jc || (i != cache->active &&
-                    cache->bank[i].epoch != cache->epoch)) {
-            continue;
-        }
-        memset(&jc->array[first], 0, TB_JMP_PAGE_SIZE * sizeof(jc->array[0]));
-        njc = cache->bank[i].njc;
-        if (njc) {
-            memset(&njc->array[nfirst], 0,
-                   TB_JMP_PAGE_SIZE * sizeof(njc->array[0]));
         }
     }
 }
@@ -970,11 +976,13 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
      * Discard jump cache entries for any tb which might potentially
      * overlap the flushed page, which includes the previous.
      */
-    if (large_page || jmp_cache_needs_full_flush()) {
+    if (large_page || latx_jmp_cache_hash_mode() != LATX_JMP_CACHE_HASH_PAGE ||
+        option_tb_pcrel || option_page_pcrel) {
+        trace_tb_jmp_cache_flush_mapping(cpu->cpu_index, addr,
+                                         TARGET_PAGE_SIZE, UINT64_MAX);
         tcg_flush_jmp_cache(cpu);
     } else {
-        tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
-        tb_jmp_cache_clear_page(cpu, addr);
+        tb_jmp_cache_clear_range(cpu, addr, 1);
     }
 }
 
@@ -1141,7 +1149,7 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
 }
 
-static void tlb_flush_range_locked(CPUArchState *env, int midx,
+static bool tlb_flush_range_locked(CPUArchState *env, int midx,
                                    vaddr addr, vaddr len,
                                    unsigned bits)
 {
@@ -1164,7 +1172,7 @@ static void tlb_flush_range_locked(CPUArchState *env, int midx,
                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
                   midx, addr, mask, len);
         tlb_flush_one_mmuidx_locked(env, midx, get_clock_realtime());
-        return;
+        return true;
     }
 
     /*
@@ -1177,7 +1185,7 @@ static void tlb_flush_range_locked(CPUArchState *env, int midx,
                   "%016" VADDR_PRIx "/%016" VADDR_PRIx ")\n",
                   midx, d->large_page_addr, d->large_page_mask);
         tlb_flush_one_mmuidx_locked(env, midx, get_clock_realtime());
-        return;
+        return true;
     }
 
     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
@@ -1189,6 +1197,7 @@ static void tlb_flush_range_locked(CPUArchState *env, int midx,
         }
         tlb_flush_vtlb_page_mask_locked(env, midx, page, mask);
     }
+    return false;
 }
 
 typedef struct {
@@ -1203,6 +1212,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
 {
     if (option_rastoptp) latxs_flush_soft_ras(cpu);
     CPUArchState *env = cpu->env_ptr;
+    bool full = false;
     int mmu_idx;
 
     assert_cpu_is_self(cpu);
@@ -1218,7 +1228,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
     }
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         if ((d.idxmap >> mmu_idx) & 1) {
-            tlb_flush_range_locked(env, mmu_idx, d.addr, d.len, d.bits);
+            full |= tlb_flush_range_locked(env, mmu_idx, d.addr, d.len,
+                                           d.bits);
         }
     }
     qemu_spin_unlock(&env_tlb(env)->c.lock);
@@ -1226,25 +1237,19 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
 #ifdef CONFIG_LATX_TU
     tu_generation_invalidate(cpu);
 #endif
-    /*
-     * If the length is larger than the jump cache size, then it will take
-     * longer to clear each entry individually than it will to clear it all.
-     */
-    if (jmp_cache_needs_full_flush() ||
-        d.len >= (TARGET_PAGE_SIZE * latx_jmp_cache_size())) {
+    /* A masked range can also invalidate virtual aliases outside the range.
+     * Large ranges are cheaper to clear at once than to collect by bucket. */
+    if (full || d.bits < TARGET_LONG_BITS ||
+        latx_jmp_cache_hash_mode() != LATX_JMP_CACHE_HASH_PAGE ||
+        option_tb_pcrel || option_page_pcrel ||
+        d.len >= TARGET_PAGE_SIZE * TB_JMP_PAGE_BUCKETS) {
+        trace_tb_jmp_cache_flush_mapping(cpu->cpu_index, d.addr, d.len,
+                                         UINT64_MAX);
         tcg_flush_jmp_cache(cpu);
         return;
     }
-
-    /*
-     * Discard jump cache entries for any tb which might potentially
-     * overlap the flushed pages, which includes the previous.
-     */
-    d.addr -= TARGET_PAGE_SIZE;
-    for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
-        tb_jmp_cache_clear_page(cpu, d.addr);
-        d.addr += TARGET_PAGE_SIZE;
-    }
+    tb_jmp_cache_clear_range(cpu, d.addr,
+                             DIV_ROUND_UP(d.len, TARGET_PAGE_SIZE));
 }
 
 static void tlb_flush_range_by_mmuidx_async_1(CPUState *cpu,

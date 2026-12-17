@@ -24,6 +24,9 @@
 #include "latx-sys-tr-sse42.h"
 #include "latx-sys-tr-ssse3.h"
 #include "tcg/tcg-internal.h"
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+#include "latx-tiered.h"
+#endif
 
 bool ir1_need_calculate_cf(IR1_INST *ir1)
 {
@@ -979,13 +982,37 @@ static bool latxs_tucp_pages_cover(const TranslationUnitPages *source,
 static bool latxs_tucp_link_can_bypass_check(const TranslationBlock *source,
                                               const TranslationBlock *target)
 {
-    return tucp_fast_direct_check() &&
-           (source->flags & HF_CPL_MASK) == HF_CPL_MASK &&
-           (target->flags & HF_CPL_MASK) == HF_CPL_MASK &&
-           tb_is_tu(source) && tb_is_tu(target) &&
-           tb_tu_identity(source) != tb_tu_identity(target) &&
-           TB_TU_PAGES(source) && TB_TU_PAGES(target) &&
-           latxs_tucp_pages_cover(TB_TU_PAGES(source), TB_TU_PAGES(target));
+    if (!tucp_fast_direct_check() ||
+        (source->flags & HF_CPL_MASK) != HF_CPL_MASK ||
+        (target->flags & HF_CPL_MASK) != HF_CPL_MASK ||
+        !TB_TU_PAGES(source) || !TB_TU_PAGES(target)) {
+        return false;
+    }
+    if (tb_is_tu(source) && tb_is_tu(target)) {
+        return tb_tu_identity(source) != tb_tu_identity(target) &&
+            latxs_tucp_pages_cover(TB_TU_PAGES(source), TB_TU_PAGES(target));
+    }
+#ifdef CONFIG_SOFTMMU
+    /*
+     * Ordinary TBs, including Quicktrans, receive an id-0 descriptor after
+     * decoding in tb_gen_code. Their single instruction page is validated
+     * by dispatch or the incoming checked/same-page link. Bypass a mixed
+     * boundary only if that proof covers every target virtual/physical pair.
+     * Keep multi-page ordinary TBs on checked entries. Quicktrans's
+     * IRQ check precedes its patch slot and is preserved by this shortcut.
+     */
+    const TranslationBlock *plain = tb_is_tu(source) ? target : source;
+    const TranslationBlock *hot = tb_is_tu(source) ? source : target;
+    if (option_tiered && tb_is_tu(source) != tb_is_tu(target) &&
+        qatomic_read(&hot->tier_hot) &&
+        !(plain->bool_flags & IS_AOT_TB) &&
+        source->flags == target->flags && source->cs_base == target->cs_base &&
+        !TB_TU_PAGES(plain)->id &&
+        tb_page_addr1(plain) == (tb_page_addr_t)-1) {
+        return latxs_tucp_pages_cover(TB_TU_PAGES(source), TB_TU_PAGES(target));
+    }
+#endif
+    return false;
 }
 
 #ifdef CONFIG_SOFTMMU
@@ -1393,10 +1420,12 @@ static void latxs_tb_set_jmp_target(TranslationBlock *tb,
             !(tb->bool_flags & IS_AOT_TB) &&
             tucp_fast_direct_check() && !tb_is_tu(tb) &&
             (tb->flags & HF_CPL_MASK) == HF_CPL_MASK &&
-            tb_is_tu(next_tb) && TB_TU_PAGES(next_tb)) {
+            tb_is_tu(next_tb) && TB_TU_PAGES(next_tb) &&
+            !latxs_tucp_link_can_bypass_check(tb, next_tb)) {
             void *entry = latxs_external_tu_stub(tb, n, (void *)target_ptr);
             if (entry) {
                 __latxs_tb_set_jmp_target(tb, n, entry, false);
+                latxs_tier_link(tb, next_tb);
             }
             return;
         }
@@ -1418,8 +1447,17 @@ static void latxs_tb_set_jmp_target(TranslationBlock *tb,
         /* The TU check label follows the normal interrupt check.  When the
          * source TU already covers every target page, patching this label
          * removes only the redundant TUCHECK, not interrupt handling. */
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+        if (option_tiered && tb_is_tu(tb) != tb_is_tu(next_tb) &&
+            latxs_tucp_link_can_bypass_check(tb, next_tb)) {
+            latxs_tier_link_bypass(tb_is_tu(tb));
+        }
+#endif
         __latxs_tb_set_jmp_target(tb, n, (void *)target_ptr,
                 use_cp_label);
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+        latxs_tier_link(tb, next_tb);
+#endif
     }
 }
 

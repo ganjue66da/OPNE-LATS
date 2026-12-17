@@ -64,6 +64,61 @@ void latxs_tr_ra_init(TRANSLATION_DATA *td)
  * -------------------------------------------------------------------
  */
 
+#ifdef CONFIG_LATX_QUICKTRANS
+const int reg_gpr_map[] = {
+    [eax_index] = 24,
+    [ecx_index] = 25,
+    [edx_index] = 26,
+    [ebx_index] = 27,
+    [esp_index] = 28,
+    [ebp_index] = 29,
+    [esi_index] = 30,
+    [edi_index] = 31,
+#ifdef TARGET_X86_64
+    [r8_index] = 12,
+    [r9_index] = 13,
+    [r10_index] = 14,
+    [r11_index] = 15,
+    [r12_index] = 16,
+    [r13_index] = 17,
+    [r14_index] = 18,
+    [r15_index] = 19,
+#endif
+};
+
+const int reg_fpr_map[] = {
+    [0] = 0,
+    [1] = 1,
+    [2] = 2,
+    [3] = 3,
+    [4] = 4,
+    [5] = 5,
+    [6] = 6,
+    [7] = 7,
+};
+
+const int reg_xmm_map[] = {
+    [0] = 16,
+    [1] = 17,
+    [2] = 18,
+    [3] = 19,
+    [4] = 20,
+    [5] = 21,
+    [6] = 22,
+    [7] = 23,
+#ifdef TARGET_X86_64
+    [8] = 24,
+    [9] = 25,
+    [10] = 26,
+    [11] = 27,
+    [12] = 28,
+    [13] = 29,
+    [14] = 30,
+    [15] = 31,
+#endif
+};
+#endif
+
 /* allocate x86 register */
 
 IR2_OPND latxs_ra_alloc_gpr(int gpr_num)

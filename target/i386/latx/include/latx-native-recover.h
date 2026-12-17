@@ -4,4 +4,7 @@
 
 #include "lats/aot-recover.h"
 
+/* Set before any TU with LLVM recovery records can execute. */
+extern bool latxs_aot_native_published;
+
 #endif

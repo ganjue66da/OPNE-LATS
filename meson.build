@@ -3744,6 +3744,50 @@ foreach target : target_dirs
     if target_base_arch == 'i386' and host_arch == 'loongarch64'
         target_inc += include_directories('target/i386/latx/include')
         target_inc += include_directories('target/i386/hamt')
+        qt = 'target/i386/latx/quicktrans'
+        if 'CONFIG_LATX_TU' in config_host and fs.exists(qt / 'src/quicktrans.c')
+          c_args += ['-DCONFIG_LATX_QUICKTRANS=1']
+          emitter = qt / 'src/emitter/fast_translator'
+          # Build reproducibly from a public submodule without modifying it.
+          # The generated include filename strip uses the same relative names.
+          qt_generated = configure_file(
+            input: files('target/i386/latx/quicktrans-lats-tier.patch',
+                         emitter / 'fast-translator.c',
+                         emitter / 'emit-exit.inc.c',
+                         emitter / 'emit-env.inc.c',
+                         emitter / 'primary-translate-body.inc.c'),
+            output: 'latx-quicktrans-emitter.c',
+            command: [python,
+              files('target/i386/latx/make-quicktrans-lats-overlay.py'),
+              '@INPUT0@', '@OUTPUT@',
+              meson.current_build_dir() / 'latx-quicktrans-overlay',
+              '@INPUT1@', '@INPUT2@', '@INPUT3@', '@INPUT4@'],
+          )
+          qt_inc = include_directories(qt / 'include',
+            qt / 'include/quicktrans/detail', qt / 'src/decoder',
+            qt / 'src/templates', emitter,
+          )
+          qt_lib = static_library('quicktrans_' + target,
+            files(qt / 'src/quicktrans.c', qt / 'src/failure.c',
+              qt / 'src/stats.c', qt / 'src/decoder/fast_decoder.c',
+              qt / 'src/decoder/fast_decoder_sse.c',
+              qt / 'src/templates/fast_decoder_template.c',
+              qt / 'src/emitter/emitter.c') + genh + qt_generated,
+            include_directories: target_inc + [qt_inc],
+            c_args: c_args + [
+              '-iquote' + (meson.current_build_dir() / 'latx-quicktrans-overlay'),
+              '-DQUICKTRANS_BUILD', '-DQUICKTRANS_ENABLE_LEGACY_LATX_TRANSLATOR',
+              '-DQUICKTRANS_LATS_RAS_DEST_ABI', '-DQUICKTRANS_LATS_SPLIT_TB_ABI',
+              '-DQUICKTRANS_LATS_TIER_COUNTER_ABI', '-DCONFIG_SOFTMMU',
+              '-Wno-unused-function', '-Wno-unused-parameter',
+              '-Wno-missing-field-initializers', '-Wno-sign-compare',
+            ],
+            build_by_default: false,
+          )
+          arch_deps += declare_dependency(link_with: qt_lib,
+            include_directories: include_directories(qt / 'include',
+                                                     qt / 'include/quicktrans/detail'))
+        endif
     endif
   else
     abi = config_target['TARGET_ABI_DIR']

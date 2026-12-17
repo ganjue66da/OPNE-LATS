@@ -57,7 +57,7 @@ else:
             errors.append(f"{ir1_type} runtime RAS link is missing")
 
 aot_create = source_block(tu_source,
-                          "static TranslationBlock* aot_tb_create",
+                          "static TranslationBlock *aot_tb_create_internal(",
                           "static int get_tb_id")
 if not aot_create:
     errors.append("AOT TB creation block is missing")

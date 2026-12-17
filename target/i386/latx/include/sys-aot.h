@@ -57,6 +57,19 @@ static inline bool aot_guest_addr_fits_s32(uint64_t guest_addr)
            guest_addr >= UINT64_C(0xffffffff80000000);
 }
 
+/* LU12I.W, optionally followed by LU32I.D, both sign-extend. */
+static inline unsigned aot_guest_page_reloc_slots(uint64_t addr)
+{
+    if (addr & 0xfff) {
+        return 0;
+    }
+    if (aot_guest_addr_fits_s32(addr)) {
+        return 1;
+    }
+    return addr <= UINT64_C(0x0007ffffffffffff) ||
+           addr >= UINT64_C(0xfff8000000000000) ? 2 : 0;
+}
+
 /* Debug counters shared by load, save and validation paths. */
 #if DEBUG_AOT
 extern uint64_t cpu_loop_exec_tb_time;
@@ -101,6 +114,10 @@ uint64_t find_page(ADDR hva);
 int recover_tb_head(TranslationBlock *curr_tb, aot_block *aot_tb);
 TranslationBlock *load_aot(CPUState *cpu, vaddr pc, uint64_t cs_base,
         uint32_t flags, int cflags, ENV *lsenv);
+/* Callers inspect the published user file in the vCPU RCU read section. */
+bool aot_user_can_replace_live_tb(void);
+bool aot_user_file_loaded(void);
+extern bool aot_hot_first_lookup_enabled;
 void check_aot_tb(TranslationBlock *curr_tb, TranslationBlock *tmp_tb);
 bool check_ir2(TranslationBlock *curr_tb, aot_block *file_tb);
 void aot_init(void);
@@ -138,10 +155,6 @@ TranslationBlock *load_tu(CPUState *cpu, vaddr pc,
         uint64_t cs_base, uint32_t flags, int cflags,
         vaddr hva, uint64_t file_disp, vaddr container_page, ENV *lsenv,
         uint32_t *loaded_tb_count);
-TranslationBlock *load_page_tu(CPUState *cpu, vaddr pc, uint64_t cs_base, uint32_t flags,
-        int cflags, vaddr hva, uint64_t file_disp, ENV *lsenv);
-TranslationBlock *load_aot_tu(CPUState *cpu, vaddr pc, uint64_t cs_base,
-        uint32_t flags, int cflags, ENV *lsenv);
 
 
 /* sys-aot-check */

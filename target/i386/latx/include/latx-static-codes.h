@@ -22,6 +22,7 @@ typedef struct latx_sc_table_t {
     uint64_t cs_bt_to_native;
     uint64_t cs_native_to_bt_ret_0;
     uint64_t cs_native_to_bt_ret_n3;
+    uint64_t cs_native_to_bt_ret_hot;
     uint64_t cs_native_to_bt_ret_n1;
     uint64_t cs_native_to_bt_ret_n0;
     //uint64_t cs_native_to_bt;

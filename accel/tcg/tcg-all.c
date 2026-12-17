@@ -176,6 +176,16 @@ static int tcg_init_machine(MachineState *ms)
     tcg_flush_mode_1_full = false;
     tcg_flush_mode_2_fifo = false;
 
+#ifdef CONFIG_SOFTMMU
+    /* Reject before prologue/CPU setup can enter the native-only backend. */
+    if ((option_tiered || option_aot_hot) &&
+        (!tcg_exec_mode_2_lat || icount_enabled() ||
+         replay_mode != REPLAY_MODE_NONE)) {
+        error_report("tiered/aothot require native LAT without icount/replay");
+        return -1;
+    }
+#endif
+
     switch (s->tcg_flush_mode) {
     case 1: tcg_flush_mode_1_full = true; break;
     case 2: tcg_flush_mode_2_fifo = true; break;

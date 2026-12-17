@@ -207,6 +207,12 @@ extern int option_page_pcrel;
 extern int option_staticcs;
 extern int option_sys_aot;
 extern int option_aot_save;
+extern int option_aot_ijmp;
+extern int option_tiered;
+extern int option_aot_hot;
+extern int option_aot_hot_layout;
+extern bool option_aot_hot_lookup;
+extern unsigned option_aot_coverage;
 extern int option_aot_fork;
 extern int option_wait_aot;
 extern int option_aot_load;
@@ -218,6 +224,7 @@ extern int option_aot_gpr_highbits;
 extern int option_tu_gpr_highbits;
 extern int option_aot_cross_page_tu;
 extern int option_llvm_aot;
+bool aot_llvm_codegen_enabled(void);
 
 static inline bool jit_tu_requested(void)
 {
@@ -247,6 +254,12 @@ static inline bool aot_tu_enabled(void)
 #endif
 }
 
+/* The dispatcher gives ready online promotions priority over disk lookup. */
+static inline bool aot_hot_tu_lookup_enabled(void)
+{
+    return option_aot_hot_lookup;
+}
+
 static inline bool tu_runtime_enabled(void)
 {
 #ifdef CONFIG_LATX_TU
@@ -263,6 +276,17 @@ static inline bool aot_cross_page_tu_enabled(void)
 #else
     return false;
 #endif
+}
+
+static inline bool aot_hot_region_save_enabled(void)
+{
+    return option_aot_save && option_tiered && option_aot_hot &&
+           !option_llvm_aot && aot_cross_page_tu_enabled();
+}
+
+static inline bool aot_hot_coverage_enabled(void)
+{
+    return aot_hot_region_save_enabled() && option_aot_coverage;
 }
 
 static inline bool aot_user_cache_enabled(void)
@@ -467,14 +491,6 @@ static inline bool tucp_fast_needs_pages_desc(void)
              TUCPFAST_FSHT_CHECK | TUCPFAST_LOOKUP_CHECK));
 }
 
-/* TLB invalidation cannot clear a page bucket for a non-page hash, or
- * when cached TUs can depend on pages other than their entry page. */
-static inline bool jmp_cache_needs_full_flush(void)
-{
-    return latx_jmp_cache_hash_mode() != LATX_JMP_CACHE_HASH_PAGE ||
-           tucp_fast_needs_pages_desc();
-}
-
 static inline bool tucp_fast_fsht_check(void)
 {
     /* FSHT hits refill NJC: every TU with a descriptor must be checked
@@ -500,6 +516,18 @@ static inline bool tucp_fast_link_check(void)
 static inline bool tucp_generation_enabled(void)
 {
     return option_tucp_generation != 0;
+}
+
+static inline bool aot_tu_call_flags_enabled(void)
+{
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    return option_aot_tu_pre_disasm && aot_cross_page_tu_enabled() &&
+           option_tucp_fast == TUCPFAST_ALL &&
+           tucp_generation_enabled() &&
+           (!option_soft_ras || (option_rastoptp && option_tu_hras));
+#else
+    return false;
+#endif
 }
 
 static inline bool tucp_generation_memset(void)

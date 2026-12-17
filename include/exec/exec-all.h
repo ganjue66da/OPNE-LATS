@@ -133,7 +133,6 @@ void latx_pcid_cache_destroy(CPUState *cpu);
 void latx_pcid_cache_reset(CPUState *cpu);
 void latx_pcid_jump_invalidate(CPUState *cpu, vaddr pc, TranslationBlock *tb);
 void latx_pcid_jump_flush(CPUState *cpu);
-void latx_pcid_jump_flush_page(CPUState *cpu, vaddr pc);
 /**
  * tlb_flush_all_cpus:
  * @cpu: src CPU of the flush
@@ -582,6 +581,9 @@ void tb_invalidate_phys_addr(hwaddr addr);
 void tb_invalidate_phys_addr(AddressSpace *as, hwaddr addr, MemTxAttrs attrs);
 #endif
 void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr);
+#ifdef CONFIG_SOFTMMU
+void tb_phys_invalidate_for_promotion(TranslationBlock *tb);
+#endif
 #if defined(CONFIG_LATX_TU) && !defined(CONFIG_USER_ONLY)
 bool tb_register_native_source_pages(TranslationBlock *owner);
 #endif

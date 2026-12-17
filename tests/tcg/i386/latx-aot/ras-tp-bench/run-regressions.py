@@ -23,6 +23,7 @@ TESTS = [
     "latx-aot/test-ras-tp-reloc.py",
     "latx-aot/test-tu-ras-state.py",
     "latx-aot/test-aot-ras-save.py",
+    "latx-aot/test-aot-tu-ras-return.py",
     "latx-aot/test-aottucp-cache-policy.py",
     "latx-aot/test-cross-page-tu-corruption.py",
     "latx-ras/check-aot-ras-link-policy.py",

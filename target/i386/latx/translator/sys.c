@@ -320,6 +320,14 @@ void latxs_tr_sys_init(TranslationBlock *tb,
 
     td->curr_tb = tb;
     td->ir1_nr = 0;
+    tb->quicktrans = false;
+    tb->tier_hot = false;
+#ifdef CONFIG_SOFTMMU
+    tb->tier_aot_cold = false;
+    tb->tier_exec_count = 0;
+    tb->tier_counter_offset = TB_JMP_OFFSET_INVALID;
+    tb->tier_counter_start = tb->tier_counter_end = TB_JMP_OFFSET_INVALID;
+#endif
 
     td->mtcc_id = get_mask_from_miscflags(tb, MF_MTCC_ID_MASK, MF_MTCC_ID_SHIFT);
 

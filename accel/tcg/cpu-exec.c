@@ -56,6 +56,10 @@
 #include "latx/include/latx-options.h"
 #include "latx/include/latx-shadow-htable.h"
 #include "latx/include/latx-config.h"
+#ifdef CONFIG_SOFTMMU
+#include "latx/include/latx-hotness-sys.h"
+#include "latx/include/latx-tiered.h"
+#endif
 #include "latx/include/lsenv.h"
 #include "latx/include/latx-sys-mmio.h"
 #include "latx/include/latx-native-asm.h"
@@ -842,6 +846,26 @@ static void latx_aot_check_flush(CPUState *cpu, unsigned mtcc,
     }
 }
 
+static bool latx_aot_retry_live_tu(const TranslationBlock *tb, uint32_t flags)
+{
+    /*
+     * Ordinary AOT returns an existing public TB. Only a cache containing
+     * native cores can replace a live JIT entry.
+     */
+    return tb && option_aot_load && aot_tu_enabled() &&
+           !(option_tiered && option_aot_hot) &&
+           (flags & HF_CPL_MASK) == HF_CPL_MASK &&
+           !(tb->bool_flags & IS_AOT_TB) && aot_user_can_replace_live_tb();
+}
+
+/* Promotion removes the live TB before publishing its recipe. Let the
+ * dispatcher consume that recipe before the ordinary loader can put the
+ * same saved TB back. Other AOT loads keep their original fast path. */
+static bool latx_aot_tb_promotion_pending(uint32_t flags)
+{
+    return (flags & HF_CPL_MASK) == HF_CPL_MASK && latxs_tier_aot_tb_pending();
+}
+
 static bool latx_aot_native_jump_target(const TranslationBlock *tb)
 {
     return tb && aot_tu_enabled() && hamt_enabled() && hamt_mode_dmw() &&
@@ -907,8 +931,7 @@ static const void *latx_helper_lookup_tb_hashtable_impl(void *_env,
         if (pc_match &&
             cached->cs_base == cs_base && cached->flags == flags &&
             tb_cflags(cached) == cflags && !tb_is_lookup_private(cached) &&
-            (!aot_tu_enabled() || (flags & HF_CPL_MASK) != HF_CPL_MASK ||
-             (cached->bool_flags & IS_AOT_TB))) {
+            !latx_aot_retry_live_tu(cached, flags)) {
             hint = cached;
         }
     }
@@ -920,9 +943,10 @@ static const void *latx_helper_lookup_tb_hashtable_impl(void *_env,
         tb = NULL;
     }
 #if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
-    /* Both CALL and ordinary JMP misses can load an existing AOT target. */
-    if ((!tb || ((flags & HF_CPL_MASK) == HF_CPL_MASK &&
-                  aot_tu_enabled() && !(tb->bool_flags & IS_AOT_TB))) &&
+    /* The main dispatcher handles bounded hot cache lookups on a miss. */
+    if ((!tb || latx_aot_retry_live_tu(tb, flags)) &&
+        (!aot_hot_tu_lookup_enabled() || (flags & HF_CPL_MASK) != HF_CPL_MASK) &&
+        !latx_aot_tb_promotion_pending(flags) &&
         QTAILQ_EMPTY(&cpu->breakpoints) &&
         !(env->hflags & HF_FORCE_TB_MODE) &&
         !(cflags & (CF_INVALID | CF_NO_ACTIVE | CF_SINGLE_STEP | CF_USE_ICOUNT))) {
@@ -1037,13 +1061,24 @@ static TranslationBlock *latx_aot_translate_call_target(CPUState *cpu, vaddr pc,
         return NULL;
     }
     if (!tb) {
-        int do_tu = jit_tu_enabled() && (flags & HF_CPL_MASK) &&
-                    !(flags & HF_FORCE_TB_MODE);
-        if (do_tu && (tlb_rw_check(env, 1, pc + cs_base) || cpu_is_inhibit_irq(cpu))) {
-            do_tu = 0;
-        }
+        bool allow_tu = jit_tu_enabled() && (flags & HF_CPL_MASK) &&
+                        !(flags & HF_FORCE_TB_MODE) &&
+                        !tlb_rw_check(env, MMU_DATA_STORE, pc + cs_base) &&
+                        !cpu_is_inhibit_irq(cpu);
         mmap_lock();
-        tb = do_tu ? tu_gen_code(cpu, pc, cs_base, flags, cflags) :
+        LatxsHotRecipe hot_recipe;
+        hot_recipe.count = 0;
+        if (allow_tu && option_tiered) {
+            latxs_tier_take(cpu, pc, cs_base, flags, cflags, &hot_recipe);
+        }
+        bool do_tu = allow_tu && !option_tiered;
+        bool static_tier = allow_tu && option_tiered && !hot_recipe.count &&
+                           latxs_hot_static_tu(cpu, flags, cflags);
+        tb = hot_recipe.count ? tu_gen_code_hot(cpu, pc, cs_base, flags,
+                                                cflags, &hot_recipe) :
+             do_tu ? tu_gen_code(cpu, pc, cs_base, flags, cflags) :
+             static_tier ? tu_gen_code_static_tier(cpu, pc, cs_base, flags,
+                                                   cflags) :
                      tb_gen_code(cpu, pc, cs_base, flags, cflags);
         mmap_unlock();
         latx_aot_check_flush(cpu, mtcc, full, partial);
@@ -1532,6 +1567,9 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit,
     CPUArchState *env = cpu->env_ptr;
     uintptr_t ret = 0;
     TranslationBlock *last_tb;
+#ifdef CONFIG_SOFTMMU
+    bool sample_hot = false;
+#endif
     const void *tb_ptr = entry ? entry : itb->tc.ptr;
 
     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
@@ -1616,7 +1654,17 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit,
         ret = tcg_qemu_tb_exec[mtcc_id](env, tb_ptr);
     } else if (qemu_tcg_mode_2_lat()) {
         latxs_before_exec_tb(cpu, itb);
+#ifdef CONFIG_SOFTMMU
+        if (unlikely(latxs_hot_state(cpu) && latxs_hot_exact_timing)) {
+            latxs_hot_enter(cpu);
+        }
+#endif
         ret = tcg_qemu_tb_exec2[mtcc_id](tb_ptr, env);
+#ifdef CONFIG_SOFTMMU
+        if (unlikely(latxs_hot_state(cpu))) {
+            sample_hot = latxs_hot_leave(cpu);
+        }
+#endif
         latxs_after_exec_tb(cpu, itb);
     } else {
         assert(0);
@@ -1676,6 +1724,11 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit,
     }
 
     trace_exec_tb_exit(last_tb, *tb_exit);
+#ifdef CONFIG_SOFTMMU
+    if (unlikely(sample_hot || *tb_exit == LATX_HOT_COUNTER_EXIT)) {
+        latxs_hot_sample(cpu, itb, last_tb, *tb_exit, sample_hot);
+    }
+#endif
     if (last_tb) {
         if (last_tb->signal_unlink[0]) {
             signal_relink_jmp_target(last_tb, 0);
@@ -1767,6 +1820,11 @@ static inline void cpu_exec_exit(CPUState *cpu)
 
 static void cpu_exec_longjmp_cleanup(CPUState *cpu)
 {
+#ifdef CONFIG_SOFTMMU
+    if (unlikely(latxs_hot_state(cpu))) {
+        latxs_hot_abort(cpu);
+    }
+#endif
     /* A nonlocal exit can discard an LLVM host frame while its ordinary
      * callee runs. Its cached return must not reenter the discarded frame. */
     /* Non-buggy compilers preserve this; assert the correct value. */
@@ -1965,6 +2023,12 @@ static void tb_add_jump(TranslationBlock *tb, int n,
     }
 
 #if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+    /* A large outlined tail may not fit this source's 16-bit patch offset.
+     * Its original checked fallback stays executable but cannot be linked. */
+    if (latxs_tu_full_tier(tb) &&
+        tb->jmp_insn_offset[n] == TB_JMP_OFFSET_INVALID) {
+        return;
+    }
     if (latx_aot_native_jump_target(tb_next) &&
         !latxs_aot_direct_call_entry(tb, n, tb_next)) {
         return;
@@ -2378,6 +2442,14 @@ static void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 
     trace_exec_tb(tb, pc);
     tb = cpu_tb_exec(cpu, tb, tb_exit, entry);
+#ifdef CONFIG_SOFTMMU
+    /* This per-invocation return tag cannot race another vCPU's counter.
+     * The stop preceded the first guest instruction and was sampled above. */
+    if (*tb_exit == LATX_HOT_COUNTER_EXIT) {
+        *last_tb = NULL;
+        return;
+    }
+#endif
     if (*tb_exit != TB_EXIT_REQUESTED) {
         *last_tb = tb;
         return;
@@ -2440,6 +2512,15 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 #endif
 
         while (!cpu_handle_interrupt(cpu, &last_tb)) {
+#ifdef CONFIG_SOFTMMU
+            if (unlikely(latxs_tier_pending())) {
+                /* Admission releases RCU and may invalidate/flush code.
+                 * No raw TB or call-entry pointer is reused afterwards. */
+                last_tb = NULL;
+                latxs_tier_run_pending(cpu);
+            }
+#endif
+
             TranslationBlock *tb;
             vaddr pc;
             uint64_t cs_base;
@@ -2515,10 +2596,22 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
             bool retry_aot = tb == NULL;
 #if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
-            retry_aot |= tb && (flags & HF_CPL_MASK) == HF_CPL_MASK &&
-                aot_tu_enabled() && !(tb->bool_flags & IS_AOT_TB);
+            bool aot_lookup_attempted = false;
+            bool hot_aot_lookup = (flags & HF_CPL_MASK) == HF_CPL_MASK &&
+                                     aot_hot_tu_lookup_enabled();
+            retry_aot |= latx_aot_retry_live_tu(tb, flags);
+            bool defer_tb_aot = retry_aot &&
+                latx_aot_tb_promotion_pending(flags);
+            bool first_aot = retry_aot && !defer_tb_aot &&
+                (!hot_aot_lookup ||
+                 (aot_hot_first_lookup_enabled && aot_user_file_loaded()));
+#else
+            const bool first_aot = retry_aot;
 #endif
-            if (retry_aot && !(flags & HF_FORCE_TB_MODE)) {
+            if (first_aot && !(flags & HF_FORCE_TB_MODE)) {
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+                aot_lookup_attempted = true;
+#endif
                 TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
                                                     flags, cflags, lsenv);
                 if (loaded && loaded->pc == pc &&
@@ -2536,18 +2629,55 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 #endif
                 mmap_lock();
 #ifdef CONFIG_LATX_TU
-                int do_tu = 0;
-                if (jit_tu_enabled() && (flags & HF_CPL_MASK) &&
-                    !(flags & HF_FORCE_TB_MODE)) {
-                    do_tu = 1;
+                bool allow_tu = jit_tu_enabled() && (flags & HF_CPL_MASK) &&
+                    !(flags & HF_FORCE_TB_MODE) && !cpu_is_inhibit_irq(cpu);
 #ifdef CONFIG_SOFTMMU
-                    if (tlb_rw_check(cpu->env_ptr, 1, pc + cs_base)) do_tu = 0;
-#endif
-                    if (cpu_is_inhibit_irq(cpu)) do_tu = 0;
+                if (allow_tu && tlb_rw_check(env, MMU_DATA_STORE, pc + cs_base)) {
+                    allow_tu = false;
                 }
+                if (allow_tu && option_tiered) {
+                    LatxsHotRecipe recipe;
 
-                tb = do_tu ? tu_gen_code(cpu, pc, cs_base, flags, cflags) :
-                             tb_gen_code(cpu, pc, cs_base, flags, cflags);
+                    if (latxs_tier_take(cpu, pc, cs_base, flags, cflags,
+                                        &recipe)) {
+                        tb = tu_gen_code_hot(cpu, pc, cs_base, flags, cflags,
+                                             &recipe);
+                    } else if (hot_aot_lookup && !aot_lookup_attempted &&
+                               latxs_hot_aot_begin(cpu)) {
+                        TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
+                                                   flags, cflags, lsenv);
+                        if (loaded && loaded->pc == pc &&
+                            loaded->cs_base == cs_base && loaded->flags == flags &&
+                            tb_cflags(loaded) == cflags) {
+                            tb = loaded;
+                        }
+                        latxs_hot_aot_lookup_done(cpu,
+                            tb && (tb->bool_flags & IS_AOT_TB), false);
+                    }
+                }
+                if (!tb && defer_tb_aot && !(flags & HF_FORCE_TB_MODE)) {
+                    TranslationBlock *loaded = load_aot(cpu, pc, cs_base,
+                                                        flags, cflags, lsenv);
+                    if (loaded && loaded->pc == pc && loaded->cs_base == cs_base &&
+                        loaded->flags == flags && tb_cflags(loaded) == cflags) {
+                        tb = loaded;
+                    }
+                }
+#endif
+                if (!tb) {
+#ifdef CONFIG_SOFTMMU
+                    if (allow_tu && option_tiered &&
+                        latxs_hot_static_tu(cpu, flags, cflags)) {
+                        tb = tu_gen_code_static_tier(cpu, pc, cs_base, flags,
+                                                     cflags);
+                    } else
+#endif
+                    if (allow_tu && !option_tiered) {
+                        tb = tu_gen_code(cpu, pc, cs_base, flags, cflags);
+                    } else {
+                        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+                    }
+                }
 #else
                 tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
 #endif
@@ -2738,8 +2868,25 @@ static void latx_njc_aligned_free(LatxNJC *cache)
 void tcg_alloc_jump_caches(CPUJumpCache **jc, LatxNJC **njc)
 {
     size_t n = latx_jmp_cache_size();
+    size_t jc_size = sizeof(**jc) + n * sizeof((*jc)->array[0]);
+    size_t deps_size = 0;
 
-    *jc = g_malloc0(sizeof(**jc) + n * sizeof((*jc)->array[0]));
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    if (latx_jmp_cache_hash_mode() == LATX_JMP_CACHE_HASH_PAGE &&
+        (jit_tu_enabled() || aot_tu_enabled())) {
+        deps_size = sizeof(CPUJumpCacheDeps);
+        QEMU_BUILD_BUG_ON(sizeof(CPUJumpCacheEntry) %
+                          __alignof__(CPUJumpCacheDeps));
+        QEMU_BUILD_BUG_ON(sizeof(CPUJumpCache) %
+                          __alignof__(CPUJumpCacheDeps));
+    }
+#endif
+    *jc = g_malloc0(jc_size + deps_size);
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    if (deps_size) {
+        (*jc)->deps = (void *)((char *)*jc + jc_size);
+    }
+#endif
     *njc = NULL;
     if (latx_jmp_cache_compact_enabled()) {
         *njc = option_table_addr ? latx_njc_aligned_alloc(n) :

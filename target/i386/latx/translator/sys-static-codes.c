@@ -14,6 +14,9 @@
 #include "translate.h"
 #include "latx-perfmap.h"
 #include "latx-static-codes.h"
+#ifdef CONFIG_SOFTMMU
+#include "latx-hotness.h"
+#endif
 #include "latx-intb-sys.h"
 #include "latx-tr.h"
 #include "latx-sys-hamt-dmw.h"
@@ -510,6 +513,11 @@ static int gen_latxs_sc_epilogue(void *code_ptr)
     la_out2i(LISA_ORI, &la_v0, &tb_ptr_opnd, 1); // n1
     la_out1(LISA_B, keep_native_frame ? &jump_cold : &label_epi);
     la_out2i(LISA_ORI, &la_v0, &tb_ptr_opnd, 0); // n0
+#ifdef CONFIG_SOFTMMU
+    la_out1(LISA_B, &label_epi);
+    la_out2i(LISA_ORI, &la_v0, &tb_ptr_opnd, LATX_HOT_COUNTER_EXIT);
+    la_out1(LISA_B, &label_epi);
+#endif
     /*
      *  0:  or   a0, zero, zero  // ret_0
      *  4:  b    6
@@ -518,6 +526,7 @@ static int gen_latxs_sc_epilogue(void *code_ptr)
      * 16:  ori  a0, tb, 1     // ret_n1
      * 20:  b    2
      * 24:  ori  a0, tb, 0     // ret_n0
+     * System mode adds B epilogue, then ORI a0,tb,2 + B epilogue at +32.
      * ------------------------
      * epilogue context switch
      * ------------------------
@@ -787,6 +796,9 @@ int target_latxs_static_codes(void *code_base, uint32_t mtcc_id)
     SET_SC_TABLE(mtcc_id, cs_native_to_bt_ret_n3, (ADDR)code_ptr + 8);
     SET_SC_TABLE(mtcc_id, cs_native_to_bt_ret_n1, (ADDR)code_ptr + 16);
     SET_SC_TABLE(mtcc_id, cs_native_to_bt_ret_n0, (ADDR)code_ptr + 24);
+#ifdef CONFIG_SOFTMMU
+    SET_SC_TABLE(mtcc_id, cs_native_to_bt_ret_hot, (ADDR)code_ptr + 32);
+#endif
     /*
      *  0:  or   a0, zero, zero  // ret_0
      *  4:  b    3
@@ -795,6 +807,7 @@ int target_latxs_static_codes(void *code_base, uint32_t mtcc_id)
      * 16:  ori  a0, tb, 1     // ret_n1
      * 20:  b    3
      * 24:  ori  a0, tb, 0     // ret_n0
+     * System mode adds B epilogue, then ORI a0,tb,2 + B epilogue at +32.
      * ------------------------
      * epilogue context switch
      * ------------------------

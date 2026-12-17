@@ -187,12 +187,12 @@ static void *read_output(FILE *file, uint64_t *size)
 
 /* Produce actual independent AOT inputs using the file-backed translator. */
 static void *make_input_bounded(int first, int count, uint64_t bias,
-                                int max_insns, uint64_t *size)
+                                int max_insns, uint32_t tier, uint64_t *size)
 {
     MergePlan p = new_plan();
     MergeGroup *group = g_new0(MergeGroup, 1);
     MergeTU *tu = g_new0(MergeTU, 1);
-    aot_tu_head head = { .tb_count = count };
+    aot_tu_head head = { .tb_count = count, .tier_info = tier };
     aot_block *blocks = g_new0(aot_block, count);
     FILE *out = tmpfile();
     int pages, tbs;
@@ -238,13 +238,13 @@ static void *make_input_bounded(int first, int count, uint64_t bias,
 
 static void *make_input(int first, int count, uint64_t bias, uint64_t *size)
 {
-    return make_input_bounded(first, count, bias, 2, size);
+    return make_input_bounded(first, count, bias, 2, 0, size);
 }
 
 static void check_different_tb_lengths(void)
 {
     uint64_t short_size, long_size, size;
-    void *short_tu = make_input_bounded(0, 1, 0, 1, &short_size);
+    void *short_tu = make_input_bounded(0, 1, 0, 1, 0, &short_size);
     void *long_tu = make_input(0, 1, 0, &long_size);
     FILE *out = tmpfile();
     int pages, tbs;
@@ -358,6 +358,66 @@ static void write_cache(const char *name, const void *data, uint64_t size)
     assert(file && fwrite(data, 1, size, file) == size);
     assert(!fclose(file));
     g_free(path);
+}
+
+static AOTEntryIndex read_entry_index(const uint8_t *data, uint64_t size)
+{
+    const aot_tail *tail = (const void *)(data + size - sizeof(*tail));
+    size_t page_info_size;
+
+    assert(aot_page_info_size(tail->page_num, &page_info_size));
+    return aot_read_entry_index(data, (const void *)((const uint8_t *)tail -
+                                                     page_info_size));
+}
+
+static void check_persisted_entry_index(void)
+{
+    uint64_t as, bs, size, repeated_size;
+    int32_t jump = 0;
+    int32_t first_jump = TARGET_PAGE_SIZE + TARGET_PAGE_SIZE - 7 - 10;
+    uint8_t *last_entry = guest_pages[1] + TARGET_PAGE_SIZE - 7;
+
+    /* Two instructions ending at the page boundary, in the non-anchor page. */
+    entry_offsets[1] = TARGET_PAGE_SIZE - 7;
+    last_entry[0] = 0xb0; /* MOV AL, 0xad */
+    last_entry[1] = 0xad;
+    last_entry[2] = 0xe9; /* JMP to the start of the next page */
+    memcpy(last_entry + 3, &jump, sizeof(jump));
+    memcpy(guest_pages[0] + 6, &first_jump, sizeof(first_jump));
+
+    option_aot_hot = 0;
+    g_autofree void *a = make_input(0, 3, 0, &as);
+    g_autofree void *b = make_input(2, 3, 0x100000, &bs);
+    assert(!read_entry_index(a, as).count);
+    assert(!read_entry_index(b, bs).count);
+    option_aot_hot = 1;
+    g_autofree void *merged = merge_inputs(b, bs, a, as, &size, 5, 1);
+    AOTEntryIndex index = read_entry_index(merged, size);
+
+    /* The lock-free filter and the disk writer must hash the same bytes,
+     * including unaligned entries and every clipped end-of-page prefix. */
+    for (unsigned offset = 0; offset < TARGET_PAGE_SIZE; offset++) {
+        assert(aot_entry_fingerprint_live(guest_pages[0], offset) ==
+               aot_entry_fingerprint(guest_pages[0], offset));
+    }
+    assert(index.count == 5);
+    for (unsigned i = 0; i < 5; i++) {
+        assert(aot_entry_index_contains(&index,
+            aot_entry_fingerprint(guest_pages[i], entry_offsets[i])));
+    }
+    assert(!aot_entry_index_contains(&index,
+                                    aot_entry_fingerprint(guest_pages[0], 1)));
+    g_autofree void *repeated = merge_inputs(b, bs, merged, size,
+                                            &repeated_size, 5, 1);
+    assert(repeated_size == size && !memcmp(repeated, merged, size));
+    write_cache("hot-index-sample", merged, size);
+
+    /* A damaged optional index must not make valid code records unusable. */
+    ((uint8_t *)index.keys)[0] ^= 1;
+    assert(validate_aot_layout(merged, size));
+    assert(!read_entry_index(merged, size).count);
+    fprintf(stderr, "PASS: persisted cross-page entry index, clipped prefix, "
+                    "legacy input, idempotent merge and checksum fallback\n");
 }
 
 static void check_cache(const char *name, const void *data, uint64_t size)
@@ -607,6 +667,8 @@ static void start_scheduler(CPUState *cpu)
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
         return;
     }
+    /* qemu_init used aotsys=0; this fixture tests reload and publication. */
+    option_aot_load = 1;
     aot_merger_start();
     if (g_getenv("AOT_TEST_SHUTDOWN")) {
         aot_request_tu_merge(true);
@@ -639,10 +701,14 @@ static void check_load_and_execute(CPUState *cpu, int mode)
     uint32_t flags = HF_CS32_MASK | HF_SS32_MASK | HF_PE_MASK | HF_CPL_MASK;
     uint64_t as, bs;
 
+    uint32_t tier = mode == 0 ? AOT_TU_TIER_HOT :
+                    mode == 1 ? AOT_TU_TIER_COLD : 0;
+
     in_aot_translate = 1;
     aot_tu_merge_cpu = cpu;
-    void *a = make_input(0, 3, 0, &as);
-    void *b = make_input(2, 3, 0x100000, &bs);
+    void *a = make_input_bounded(0, 3, 0, 2, tier, &as);
+    void *b = make_input_bounded(2, 3, 0x100000, 2,
+                                tier ? AOT_TU_TIER_COLD : 0, &bs);
     char *add_name = g_strdup_printf("%ssys-aot-user-add1", aot_file_path);
 
     write_cache("sys-aot-user", a, as);
@@ -673,11 +739,28 @@ static void check_load_and_execute(CPUState *cpu, int mode)
     user_aot_file = load_aot_file("sys-aot-user", AOT_USER);
     assert(user_aot_file);
     rcu_read_lock();
+    vaddr entry = guest_base + 3 * TARGET_PAGE_SIZE;
+    if (mode == 0) {
+        /* Keep the entry bytes intact. Changes on its own page, the anchor,
+         * or a third dependency must independently reject the cached TU. */
+        const int pages[] = { 3, 0, 2 };
+
+        for (unsigned i = 0; i < G_N_ELEMENTS(pages); i++) {
+            vaddr addr = guest_base + pages[i] * TARGET_PAGE_SIZE + 128;
+            uint8_t changed = guest_pages[pages[i]][128] ^ 1;
+
+            cpu_physical_memory_write(addr, &changed, 1);
+            assert(!load_aot(cpu, entry, 0, flags, 0, lsenv));
+            cpu_physical_memory_write(addr, &guest_pages[pages[i]][128], 1);
+        }
+        fprintf(stderr, "PASS: entry, anchor and third dependency mutations rejected\n");
+    }
     /* Load through a non-anchor member, then execute every member entry. */
-    TranslationBlock *loaded = load_aot(cpu, guest_base + 3 * TARGET_PAGE_SIZE,
-                                        0, flags, 0, lsenv);
+    TranslationBlock *loaded = load_aot(cpu, entry, 0, flags, 0, lsenv);
 
     assert(loaded && (loaded->bool_flags & IS_AOT_TB));
+    assert(loaded->tier_hot == (tier == AOT_TU_TIER_HOT));
+    assert(loaded->tier_aot_cold == (tier == AOT_TU_TIER_COLD));
     for (int i = 0; i < 5; i++) {
         uint64_t pc = guest_base + i * TARGET_PAGE_SIZE + entry_offsets[i];
         TranslationBlock *tb = tb_htable_lookup(cpu, pc, 0, flags, 0);
@@ -913,6 +996,11 @@ static void run_test(CPUState *cpu, run_on_cpu_data unused)
         memcpy(p + 1, &imm, sizeof(imm));
         p[5] = 0xe9; /* jmp next page */
         memcpy(p + 6, &rel, sizeof(rel));
+    }
+    if (g_getenv("AOT_TEST_ENTRY_INDEX")) {
+        check_persisted_entry_index();
+        fflush(NULL);
+        _exit(0);
     }
     if (g_getenv("AOT_TEST_SCHEDULER")) {
         start_scheduler(cpu);

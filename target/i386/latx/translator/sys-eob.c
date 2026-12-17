@@ -485,7 +485,19 @@ static void latxs_sys_eob_prepare(SysEOBContext *ctx, IR1_INST *pir1)
 static void latxs_sys_eob_update_eip(SysEOBContext *ctx, IR1_INST *pir1)
 {
     ADDRX next_eip = ir1_addr_next(pir1);
-    if (option_lazypc && !ctx->link_indir) {
+    bool record_next = !ctx->link_indir;
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    /* A spanning instruction that falls through uses the indirect lookup
+     * for dispatch, but its next PC is known. Keep that edge in the hot
+     * graph so the instruction and the backedge can share one TU. */
+    if (option_tiered && cp_tu() && cp_tu_pages() && ctx->can_link &&
+        ctx->td->sys_eob_use_fsht && !ctx->tb->cs_base &&
+        (ctx->tb->flags & HF_CPL_MASK) == HF_CPL_MASK &&
+        tb_page_addr1(ctx->tb) != -1 && latxs_ir1_is_cross_page(pir1)) {
+        record_next = true;
+    }
+#endif
+    if (option_lazypc && record_next) {
         ctx->tb->next_pc[0] = next_eip;
     }
     /* SYSCALL applies FMASK before the single-step trap is tested. */
@@ -1398,6 +1410,7 @@ typedef struct ExitTBContext {
     bool target_maybe_cross_page_block;
     bool target_in_current_tu;
     bool cross_page_intcheck;
+    bool hot_conditional_exit;
 } ExitTBContext;
 
 typedef struct ExitTBEmitState {
@@ -1405,6 +1418,7 @@ typedef struct ExitTBEmitState {
     int tblink_stub_mode;
     bool loaded_tb_addr;
     bool saved_next_eip;
+    IR2_OPND interrupt_source, interrupt_target;
 #ifdef CONFIG_SOFTMMU
     bool cp_inline_p0;
     IR2_OPND cp_inline_fallback;
@@ -1426,6 +1440,12 @@ typedef struct HrasDirectCall {
     ExitTBContext ctx;
     ExitTBEmitState state;
     IR2_OPND cold;
+    int succ_id;
+    bool outlined_check;
+    bool local_irq;
+    IR2_OPND conditional_source;
+    unsigned conditional_bits;
+    typeof(tu_data->eflag_opt_data) cold_flags;
 } HrasDirectCall;
 
 static bool tu_hras_return_adjacent(TranslationBlock *tb, IR1_INST *branch);
@@ -1439,9 +1459,19 @@ bool latxs_hras_direct_checks_fit(uint32_t count, void *const *direct_calls,
         const ExitTBEmitState *state;
         int64_t distance, limit;
 
-        if (!call || !call->state.hras_check_bits) {
-            continue;
+        if (!call) continue;
+        if (call->conditional_bits) {
+            distance = (int64_t)label_pos[call->cold.val] -
+                       label_pos[call->conditional_source.val];
+            limit = INT64_C(1) << (call->conditional_bits - 1);
+            if (distance < -limit || distance >= limit) return false;
         }
+        if (call->state.emitted_interrupt_check) {
+            distance = (int64_t)label_pos[call->state.interrupt_target.val] -
+                       label_pos[call->state.interrupt_source.val];
+            if (distance < -32768 || distance > 32767) return false;
+        }
+        if (!call->state.hras_check_bits) continue;
         state = &call->state;
         g_assert(label_pos[state->hras_check_source.val] >= 0);
         g_assert(label_pos[state->tu_generation_fallback.val] >= 0);
@@ -1474,7 +1504,10 @@ static bool latxs_tr_exit_tb_uses_tu_check(const ExitTBContext *ctx)
 static void latxs_tr_exit_tb_prepare_direct_interrupt(ExitTBContext *ctx,
         ExitTBEmitState *state, IR1_INST *branch, int succ_id)
 {
-    if (ctx->target_is_indirect || !succ_id) {
+    if (ctx->target_is_indirect || ctx->hot_conditional_exit) {
+        return;
+    }
+    if (!succ_id) {
         return;
     }
 
@@ -1489,8 +1522,12 @@ static void latxs_tr_exit_tb_prepare_direct_interrupt(ExitTBContext *ctx,
 
     if (latxs_check_interrupt_at_block_end()) {
         latxs_load_intcheck_to_reg(&la_a3);
+        state->interrupt_source = la_new_label();
+        state->interrupt_target =
+            *latxs_ir2_interrupt_get_label(ctx->curr_tb, succ_id);
+        la_label(state->interrupt_source);
         latxs_append_ir2_opnd3(LISA_BLT, &la_a3, &la_zero,
-                latxs_ir2_interrupt_get_label(ctx->curr_tb, succ_id));
+                &state->interrupt_target);
         state->emitted_interrupt_check = 1;
     } else if (option_int_opt == IRQ_CHECK_ASYNC_NOTIFY) {
         ctx->curr_tb->int_opt[succ_id] = 1;
@@ -2025,6 +2062,28 @@ static void external_tu_count(uint64_t *counter)
     la_out3(LISA_AMADD_D, &la_zero, &la_a0, &la_a1);
 }
 
+/* An external stub is private until its source link is published. Its target
+ * never changes; unlink retires the whole stub until the code cache resets. */
+static bool external_tu_direct_jump(uint32_t *slot, uintptr_t target)
+{
+    int64_t bytes = (int64_t)(target - (uintptr_t)slot);
+    int64_t words = bytes >> 2;
+
+    if (bytes & 3) return false;
+    if (words == sextract64(words, 0, 26)) {
+        slot[0] = 0x50000000 | ((words >> 16) & 0x3ff) |
+                  (((uint64_t)words << 10) & 0x3fffc00);
+        slot[1] = 0x03400000; /* NOP */
+        return true;
+    }
+    int64_t upper = (words + (1 << 15)) >> 16;
+    if (words != sextract64(words, 0, 36) ||
+        upper != sextract64(upper, 0, 20)) return false;
+    slot[0] = 0x1e000004 | ((upper & 0xfffff) << 5); /* PCADDU18I a0 */
+    slot[1] = 0x4c000080 | ((words & 0xffff) << 10); /* JIRL zero,a0 */
+    return true;
+}
+
 void *latxs_external_tu_stub(TranslationBlock *tb, int n, void *target)
 {
     TRANSLATION_DATA *saved = lsenv->tr_data;
@@ -2033,6 +2092,9 @@ void *latxs_external_tu_stub(TranslationBlock *tb, int n, void *target)
     pthread_mutex_lock(&external_tu_lock);
     ExternalTUStub *stub = external_tu_alloc_locked(mtcc, tb->tc.ptr);
     pthread_mutex_unlock(&external_tu_lock);
+    /* A relative jump preserves the shared DMW code alias. Other execution
+     * modes retain the existing absolute sequence. */
+    bool direct = option_tiered && hamt_enabled() && hamt_mode_dmw();
     IR2_OPND done, tbptr;
     uint64_t check;
     int nr;
@@ -2088,21 +2150,28 @@ void *latxs_external_tu_stub(TranslationBlock *tb, int n, void *target)
     if (stub->trace) {
         external_tu_count(&stub->successes);
     }
-    la_imm(&la_a0, (uintptr_t)&stub->target);
-    if (hamt_enabled()) {
-        latxs_tr_dmw_in_fix_mem(&la_a0);
+    if (direct) {
+        /* Resolve this private two-word tail after IR2 assembly. */
+        la_out2i(LISA_ANDI, &la_zero, &la_zero, 0);
+        la_out2i(LISA_ANDI, &la_zero, &la_zero, 0);
+    } else {
+        la_imm(&la_a0, (uintptr_t)&stub->target);
+        if (hamt_enabled()) {
+            latxs_tr_dmw_in_fix_mem(&la_a0);
+        }
+        la_out2i(LISA_LD_D, &la_a0, &la_a0, 0);
+        if (hamt_enabled()) {
+            latxs_tr_dmw_in_fix_mem(&la_a0);
+        }
+        la_out2i(LISA_JIRL, &la_zero, &la_a0, 0);
     }
-    la_out2i(LISA_LD_D, &la_a0, &la_a0, 0);
-    if (hamt_enabled()) {
-        latxs_tr_dmw_in_fix_mem(&la_a0);
-    }
-    la_out2i(LISA_JIRL, &la_zero, &la_a0, 0);
     lsassert(scratch.ir2_asm_nr <= ARRAY_SIZE(stub->code));
     nr = latxs_tr_ir2_assemble(stub->code);
     latxs_tr_fini();
     mm_free(scratch.ir2_array);
     lsenv->tr_data = saved;
-    if (nr < 0) {
+    if (nr < 0 || (direct && (nr < 2 ||
+        !external_tu_direct_jump(stub->code + nr - 2, (uintptr_t)target)))) {
         return NULL;
     }
     flush_idcache_range((uintptr_t)stub->code, (uintptr_t)stub->code, nr * 4);
@@ -2187,25 +2256,70 @@ static bool latxs_tr_exit_tb_tu_cold_exit_eligible(
 }
 
 #ifdef CONFIG_SOFTMMU
-static bool tu_hras_emit_local_irq_branch(const ExitTBContext *ctx,
-        const ExitTBEmitState *state, IR1_INST *branch, int succ_id)
+static bool tu_outline_hot_check(const ExitTBContext *ctx,
+        ExitTBEmitState *state, IR1_INST *branch, int succ_id)
+{
+    TranslationBlock *tb = ctx->curr_tb;
+    TranslationBlock *other = tb->s_data->next_tb[succ_id ^ 1];
+    HrasDirectCall *cold;
+
+    if (!latxs_tu_full_tier(tb) ||
+        !ir1_is_branch(branch) || ctx->tr_ctx->hras_direct_call ||
+        ctx->tr_ctx->hras_long_checks || !other || !tb_is_in_tb_list(other)) {
+        return false;
+    }
+    /* The other edge stays within this TU's validated pages. Keep this
+     * external edge's generation check and patch slot in the shared tail. */
+    cold = g_new0(HrasDirectCall, 1);
+    cold->ctx = *ctx;
+    cold->cold = la_new_label();
+    cold->succ_id = succ_id;
+    cold->outlined_check = true;
+    ctx->tr_ctx->hras_direct_call = cold;
+    state->deferred_tu_cold_exit = true;
+    if (!ctx->hot_conditional_exit) la_out1(LISA_B, &cold->cold);
+    return true;
+}
+
+static bool tu_local_irq_branch_eligible(const ExitTBContext *ctx,
+                                         IR1_INST *branch, int succ_id)
 {
     TranslationBlock *tb = ctx->curr_tb;
 
-    /* The caller has already selected an owner-local TU cold exit. */
-    if (!option_tu_hras || !option_rastoptp || !option_soft_ras ||
-        in_aot_translate || option_aot_save ||
-        succ_id != TU_TB_INDEX_TARGET || !ctx->target_in_current_tu ||
-        !state->emitted_interrupt_check || !ir1_is_branch(branch) ||
+    /* The caller has already selected the IRQ cold exit. Only a target
+     * in the same TU can use a fixed edge instead of a relink slot. */
+    if (succ_id != TU_TB_INDEX_TARGET || !ctx->target_in_current_tu ||
+        !ir1_is_branch(branch) ||
         !(tb->flags & HF_CS64_MASK) || tb->cs_base ||
         (tb->flags & HF_CPL_MASK) != HF_CPL_MASK) {
         return false;
     }
-    /* Keep the IRQ check, but reuse the TU's fixed local edge rather than
-     * an 8-byte relink slot whose alignment NOP can enter a hot loop. */
+    bool jit_local = option_tu_hras && option_rastoptp && option_soft_ras &&
+                     !in_aot_translate && !option_aot_save;
+    bool aot_backedge = option_tiered && option_irq_backedge &&
+        in_aot_translate && option_aot_save && aot_cross_page_tu_enabled() &&
+        ir1_target_addr(branch) <= ir1_addr(branch);
+    return jit_local || aot_backedge;
+}
+
+static void tu_emit_fixed_target_branch(TranslationBlock *tb)
+{
+    /* TU assembly fixes the B before serialization. Its displacement stays
+     * valid when the whole TU moves. The IRQ exit and its relocations are
+     * emitted separately, and external edges still use their relink slots. */
     tb->s_data->tu_jmp[TU_TB_INDEX_TARGET] =
         get_current_inst_addr(tb) - (uintptr_t)tb->tc.ptr;
     latxs_append_ir2_opnda(LISA_B, 0);
+}
+
+static bool tu_emit_local_irq_branch(const ExitTBContext *ctx,
+        const ExitTBEmitState *state, IR1_INST *branch, int succ_id)
+{
+    if (!state->emitted_interrupt_check ||
+        !tu_local_irq_branch_eligible(ctx, branch, succ_id)) {
+        return false;
+    }
+    tu_emit_fixed_target_branch(ctx->curr_tb);
     return true;
 }
 #endif
@@ -2253,7 +2367,7 @@ static void latxs_tr_exit_tb_emit_link_stub(const ExitTBContext *ctx,
             state->deferred_tu_cold_exit = true;
             la_label_name(cold_exit_label, "TU direct cold exit");
 #ifdef CONFIG_SOFTMMU
-            if (!tu_hras_emit_local_irq_branch(ctx, state, branch, succ_id))
+            if (!tu_emit_local_irq_branch(ctx, state, branch, succ_id))
 #endif
             {
                 latxs_tr_gen_exit_tb_j_tb_link_cold(
@@ -2306,6 +2420,11 @@ static void latxs_tr_exit_tb_emit_link_stub(const ExitTBContext *ctx,
             /* The final link instruction is immediately before return TB. */
             la_out1(LISA_B, &cold);
             la_out_nop();
+            break;
+        }
+#endif
+#ifdef CONFIG_SOFTMMU
+        if (tu_outline_hot_check(ctx, state, branch, succ_id)) {
             break;
         }
 #endif
@@ -2417,7 +2536,8 @@ static void latxs_tr_emit_aot_ijmp_observe(const ExitTBContext *ctx,
                                            IR1_INST *branch)
 {
 #ifdef CONFIG_SOFTMMU
-    if (option_aot_save && !in_aot_translate && aot_tu_enabled() &&
+    if (option_aot_save && option_aot_ijmp && !in_aot_translate &&
+        aot_tu_enabled() &&
         ctx->branch_opcode == X86_INS_JMP && ir1_is_indirect_jmp(branch) &&
         latxs_ir1_data_size(branch) != 16 &&
         (ctx->curr_tb->flags & HF_CS64_MASK) && !ctx->curr_tb->cs_base &&
@@ -2515,10 +2635,24 @@ static bool latxs_tr_exit_tb_outline_irq(const ExitTBContext *ctx)
     TranslationBlock *tb = ctx->curr_tb;
     unsigned mask = ctx->branch_opcode == X86_INS_JMP ? 1 : 2;
 
-    return (option_irq_outline & mask) && option_tu_hras == 2 &&
-           !in_aot_translate && !option_aot_save &&
-           (tb->flags & HF_CS64_MASK) && !tb->cs_base &&
-           (tb->flags & HF_CPL_MASK) == HF_CPL_MASK;
+    if (option_tu_hras != 2 || !(tb->flags & HF_CS64_MASK) || tb->cs_base ||
+        (tb->flags & HF_CPL_MASK) != HF_CPL_MASK) {
+        return false;
+    }
+    if (!in_aot_translate) {
+        return !option_aot_save && (option_irq_outline & mask);
+    }
+#if defined(CONFIG_LATX_TU) && defined(CONFIG_SOFTMMU)
+    /* The read-side option is disabled during AOT recording and save. */
+
+    return option_aot_save && aot_cross_page_tu_enabled() &&
+           option_arch_opt && option_int_opt == IRQ_CHECK_BLOCK_END &&
+           ctx->branch_opcode == X86_INS_CALL && ctx->target_is_indirect &&
+           ctx->tr_ctx->hras_indirect_call.valid &&
+           !ctx->tr_ctx->hras_long_checks && latxs_tu_full_tier(tb);
+#else
+    return false;
+#endif
 }
 
 static void latxs_tr_exit_tb_emit_indirect_interrupt(const ExitTBContext *ctx,
@@ -2988,6 +3122,46 @@ void latxs_tr_gen_indirect_call_cold(
     }
 }
 
+static void latxs_tr_gen_deferred_direct_exit(HrasDirectCall *call,
+        TranslationBlock *tb, IR1_INST *branch)
+{
+    IR2_OPND tbptr;
+
+    la_label(call->cold);
+    if (call->cold_flags.ef_valid) {
+        typeof(tu_data->eflag_opt_data) saved_flags = tu_data->eflag_opt_data;
+        tu_data->eflag_opt_data = call->cold_flags;
+        TU_EFLAG_OPT_GEN(tu_data);
+        tu_data->eflag_opt_data = saved_flags;
+    }
+    tbptr = latxs_ra_alloc_dbt_arg1();
+#ifdef CONFIG_SOFTMMU
+    if (call->local_irq) {
+        /* This edge stays within the validated TU. Only an IRQ can exit it. */
+        latxs_tr_exit_tb_prepare_direct_interrupt(&call->ctx, &call->state,
+                branch, call->succ_id);
+        g_assert(call->state.emitted_interrupt_check);
+        tu_emit_fixed_target_branch(tb);
+    } else if (call->outlined_check) {
+        if (call->ctx.hot_conditional_exit) {
+            ExitTBContext irq_ctx = call->ctx;
+            irq_ctx.hot_conditional_exit = false;
+            latxs_tr_exit_tb_prepare_direct_interrupt(&irq_ctx, &call->state,
+                    branch, call->succ_id);
+        }
+        latxs_tr_exit_tb_set_cp_label(tb, call->succ_id,
+                "outlined hot TU check bypass");
+        latxs_tr_exit_tb_emit_tu_check_stub(&call->ctx, &call->state,
+                &tbptr, (ADDR)tb, call->succ_id);
+    }
+#endif
+    if (call->state.emitted_interrupt_check) {
+        latxs_ir2_interrupt_set_label(tb, call->succ_id);
+    }
+    latxs_tr_exit_tb_emit_direct_action(&call->ctx, &call->state,
+            &tbptr, (ADDR)tb, branch, call->succ_id);
+}
+
 void latxs_tr_gen_tu_cold_exits(uint32_t tb_num_in_tu,
         TranslationBlock **tb_list,
         const HrasIndirectCallLabels *indirect_calls,
@@ -3094,7 +3268,6 @@ void latxs_tr_gen_tu_cold_exits(uint32_t tb_num_in_tu,
     for (i = 0; direct_calls && i < tb_num_in_tu; i++) {
         HrasDirectCall *call = direct_calls[i];
         TranslationBlock *tb = tb_list[i];
-        IR2_OPND tbptr;
         IR1_INST *branch;
 
         if (!call) continue;
@@ -3105,13 +3278,7 @@ void latxs_tr_gen_tu_cold_exits(uint32_t tb_num_in_tu,
         td->ignore_eip_update = tb->s_data->ignore_eip_update;
         td->sys.code64 = (tb->flags >> HF_CS64_SHIFT) & 1;
         branch = (IR1_INST *)tb->s_data->ir1 + tb->icount - 1;
-        la_label(call->cold);
-        if (call->state.emitted_interrupt_check) {
-            latxs_ir2_interrupt_set_label(tb, 0);
-        }
-        tbptr = latxs_ra_alloc_dbt_arg1();
-        latxs_tr_exit_tb_emit_direct_action(&call->ctx, &call->state,
-                &tbptr, (ADDR)tb, branch, 0);
+        latxs_tr_gen_deferred_direct_exit(call, tb, branch);
         tu_call_cold_reloc_end(tb, main_start, main_end);
     }
 
@@ -3125,6 +3292,12 @@ void latxs_tr_gen_tu_cold_exits(uint32_t tb_num_in_tu,
         td->ir1_inst_array = tb->s_data->ir1;
         td->ignore_eip_update = tb->s_data->ignore_eip_update;
         td->sys.code64 = (tb->flags >> HF_CS64_SHIFT) & 1;
+        int main_start = 0, main_end = 0;
+        bool aot_outline = in_aot_translate && indirect_calls[i].irq_deferred;
+
+        if (aot_outline) {
+            tu_call_cold_reloc_begin(tb, &main_start, &main_end);
+        }
         if (indirect_calls[i].irq_deferred) {
             HrasIndirectCallLabels labels = indirect_calls[i];
             la_label(labels.irq);
@@ -3136,6 +3309,9 @@ void latxs_tr_gen_tu_cold_exits(uint32_t tb_num_in_tu,
             gen_latxs_intb_fsht_call_miss_saved(labels.fsht_id,
                 labels.fsht_fast, &labels.fsht,
                 &labels.miss, &labels.call, labels.fsht_scratch);
+        }
+        if (aot_outline) {
+            tu_call_cold_reloc_end(tb, main_start, main_end);
         }
         if (indirect_calls[i].valid) {
             latxs_tr_gen_indirect_call_cold(indirect_calls[i]);
@@ -3150,7 +3326,7 @@ void latxs_tr_gen_tu_cold_exits(uint32_t tb_num_in_tu,
 }
 #endif
 
-void latxs_tr_generate_exit_tb(IR1_INST *branch, int succ_id)
+static ExitTBContext latxs_tr_exit_tb_context(IR1_INST *branch, int succ_id)
 {
     ExitTBContext ctx = {
         .branch_opcode = ir1_opcode(branch),
@@ -3180,6 +3356,74 @@ void latxs_tr_generate_exit_tb(IR1_INST *branch, int succ_id)
         }
     }
 #endif
+    return ctx;
+}
+
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+bool latxs_tr_generate_hot_conditional_exit(IR1_INST *branch, int succ_id,
+        IR2_OPCODE opcode, IR2_OPND cond0, IR2_OPND cond1)
+{
+    ExitTBContext ctx = latxs_tr_exit_tb_context(branch, succ_id);
+    TranslationBlock *tb = ctx.curr_tb;
+    TranslationBlock *other = tb->s_data->next_tb[succ_id ^ 1];
+    ExitTBEmitState state = { 0 };
+    HrasDirectCall *cold;
+    IR2_OPND tbptr;
+
+    if (!latxs_tu_full_tier(tb) || option_int_opt != IRQ_CHECK_BLOCK_END ||
+        !ctx.allow_tb_link || cpu_hit_breakpoint() ||
+        (tb_cflags(tb) & CF_PCREL) || ctx.target_is_indirect ||
+        !ir1_is_branch(branch) || ctx.tr_ctx->hras_direct_call ||
+        ctx.tr_ctx->hras_long_checks || !other ||
+        !tb_is_in_tb_list(other)) return false;
+
+    /* Emit only the guest condition here. Its taken edge owns the complete
+     * original exit, including IRQ polling, generation validation and repair.
+     * The other native edge can fall through without a taken skip branch. */
+    if (ctx.target_in_current_tu) {
+        state.tblink_stub_mode = TBLINK_STUB_DIRECT;
+        if (!latxs_tu_aot_cold_backedge(tb) || !tb_is_adjacent(tb, other) ||
+            !tu_local_irq_branch_eligible(&ctx, branch, succ_id) ||
+            !latxs_tr_exit_tb_tu_cold_exit_eligible(&ctx, &state, succ_id)) {
+            return false;
+        }
+        cold = g_new0(HrasDirectCall, 1);
+        cold->ctx = ctx;
+        cold->cold = la_new_label();
+        cold->succ_id = succ_id;
+        cold->local_irq = true;
+        ctx.tr_ctx->hras_direct_call = cold;
+        state.deferred_tu_cold_exit = true;
+        tbptr = latxs_ra_alloc_dbt_arg1();
+    } else {
+        if (!latxs_tr_exit_tb_uses_tu_check(&ctx)) {
+            return false;
+        }
+        ctx.hot_conditional_exit = true;
+        tbptr = latxs_ra_alloc_dbt_arg1();
+        latxs_tr_exit_tb_prepare(&ctx, &state, &tbptr, (ADDR)tb, branch, succ_id);
+        cold = ctx.tr_ctx->hras_direct_call;
+        g_assert(cold && cold->outlined_check);
+    }
+    cold->conditional_source = la_new_label();
+    cold->conditional_bits = latxs_ir2_opnd_is_inv(&cond1) ? 21 : 16;
+    if (TU_EFLAG_OPT_VALID(tu_data) == (succ_id ? 2 : 1)) {
+        cold->cold_flags = tu_data->eflag_opt_data;
+    }
+    la_label(cold->conditional_source);
+    if (latxs_ir2_opnd_is_inv(&cond1)) {
+        latxs_append_ir2_opnd2(opcode, &cond0, &cold->cold);
+    } else {
+        latxs_append_ir2_opnd3(opcode, &cond0, &cond1, &cold->cold);
+    }
+    latxs_tr_exit_tb_finish(&ctx, &state, &tbptr, (ADDR)tb, branch, succ_id);
+    return true;
+}
+#endif
+
+void latxs_tr_generate_exit_tb(IR1_INST *branch, int succ_id)
+{
+    ExitTBContext ctx = latxs_tr_exit_tb_context(branch, succ_id);
     ExitTBEmitState state = { 0 };
     IR2_OPND tbptr = latxs_ra_alloc_dbt_arg1(); /* t8($24) */
     ADDR tb_addr = (ADDR)ctx.curr_tb;

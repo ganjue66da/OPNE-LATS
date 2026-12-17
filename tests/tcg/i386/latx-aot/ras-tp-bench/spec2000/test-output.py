@@ -220,7 +220,7 @@ time.sleep(30)
             if hanging:
                 status=Path('/proc')/str(worker)/'stat'
                 try:state=status.read_text().split(') ',1)[1][0]
-                except FileNotFoundError:state='gone'
+                except (FileNotFoundError, ProcessLookupError):state='gone'
                 assert state in ('gone','Z')
             assert control.poll() is None
             vm.close() # repeated cleanup does not signal a reused PID

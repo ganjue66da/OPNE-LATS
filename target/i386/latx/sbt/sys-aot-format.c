@@ -15,8 +15,12 @@
 #include "lats/aot-cpu-query.h"
 #include "lats/aot-x87.h"
 #include "lats/aot-system.h"
+#include "qemu/atomic.h"
 #include "qemu/bitops.h"
+#include "qemu/bswap.h"
+#include <sys/mman.h>
 #include "qemu/xxhash.h"
+#include "tcg/tcg-split-tb.h"
 
 /* cross_page */
 /* instptn */
@@ -92,6 +96,8 @@
 #define AOT_NJC_INLINE_LAYOUT_CODEGEN (UINT32_C(1) << 26)
 #define AOT_PCID_ASID_CODEGEN (UINT32_C(1) << 27)
 #define AOT_PCID_CACHE_CODEGEN (UINT32_C(1) << 28)
+#define AOT_TB_COMPACT_POINTER_CODEGEN (UINT32_C(1) << 29)
+#define AOT_CALL_FLAGS_CODEGEN (UINT32_C(1) << 30)
 
 /* Bits 6 and 7 were unused counter options, never emitted in the flags. */
 #define SHBR_LEVEL_SHIFT 6
@@ -242,6 +248,11 @@ static uint32_t get_aot_tu_codegen_flags(uint32_t aot_mode)
     /* The r2 convention also changes plain AOT TBs and helper boundaries. */
     uint32_t flags = option_rastoptp ? AOT_RAS_TP_CODEGEN : 0;
 
+    /* The TB metadata mapping can change the pointer convention in both
+     * core and user code even with the same split-TB option. */
+    if (option_split_tb && split_tb_base_ok()) {
+        flags |= AOT_TB_COMPACT_POINTER_CODEGEN;
+    }
     /* Inline DMW helper returns restore either a constant or a vCPU ASID. */
     if (option_pcid_asid) {
         flags |= AOT_PCID_ASID_CODEGEN;
@@ -257,6 +268,10 @@ static uint32_t get_aot_tu_codegen_flags(uint32_t aot_mode)
             ((option_ghbr & AOT_GHBR_LEVEL_MASK) << AOT_GHBR_LEVEL_SHIFT);
 
         if (aot_tu_enabled()) {
+            /* Older readers cannot track writes to proof-only pages. */
+            if (aot_tu_call_flags_enabled()) {
+                flags |= AOT_CALL_FLAGS_CODEGEN;
+            }
             if (option_irq_backedge) {
                 flags |= AOT_IRQ_BACKEDGE_CODEGEN;
             }
@@ -465,6 +480,391 @@ aot_tail *get_aot_tail(int fd)
     return tail;
 }
 
+/* Locate the end of the executable page records independently of the index. */
+bool aot_page_data_size(const uint8_t *file, const page_info_array_t *pages,
+                        uint64_t *size)
+{
+    uint64_t limit = (const uint8_t *)pages - file;
+    uint64_t offset, length;
+    const page_head *last;
+
+    *size = 0;
+    if (!pages->page_count) {
+        return true;
+    }
+    offset = pages->pages[pages->page_count - 1].file_offset;
+    if (offset > limit || limit - offset < sizeof(*last)) {
+        return false;
+    }
+    last = (const page_head *)(file + offset);
+    if (last->curr_page_sum_size < sizeof(*last) + TARGET_PAGE_SIZE) {
+        return false;
+    }
+    length = last->curr_page_sum_size;
+    if (length > limit - offset) {
+        return false;
+    }
+    *size = offset + length;
+    return true;
+}
+
+static uint64_t aot_entry_prefix_hash(const uint8_t *prefix,
+                                      unsigned offset, unsigned length)
+{
+    return qemu_xxhash64_4(ldq_le_p(prefix), ldq_le_p(prefix + 8),
+                          offset, length);
+}
+
+uint64_t aot_entry_fingerprint(const uint8_t *page, unsigned offset)
+{
+    unsigned length = MIN(AOT_ENTRY_PREFIX_SIZE, TARGET_PAGE_SIZE - offset);
+    const uint8_t *prefix = page + offset;
+    uint8_t tail[AOT_ENTRY_PREFIX_SIZE] = { 0 };
+
+    /* Never read through the end of the code page. */
+    if (length < AOT_ENTRY_PREFIX_SIZE) {
+        memcpy(tail, prefix, length);
+        prefix = tail;
+    }
+    return aot_entry_prefix_hash(prefix, offset, length);
+}
+
+uint64_t aot_entry_fingerprint_live(const uint8_t *page, unsigned offset)
+{
+    unsigned length = MIN(AOT_ENTRY_PREFIX_SIZE, TARGET_PAGE_SIZE - offset);
+    uint8_t prefix[AOT_ENTRY_PREFIX_SIZE] = { 0 };
+
+    /* Another vCPU can be writing here. A racy prefix is safe for this hint:
+     * a negative only skips AOT, and a positive still needs locked checks. */
+    for (unsigned i = 0; i < length; i++) {
+        prefix[i] = qatomic_read(&page[offset + i]);
+    }
+    return aot_entry_prefix_hash(prefix, offset, length);
+}
+
+static uint64_t aot_entry_index_checksum(uint64_t checksum, uint64_t key)
+{
+    return (checksum ^ key) * UINT64_C(1099511628211);
+}
+
+#define AOT_ENTRY_INDEX_CHECKSUM_SEED UINT64_C(14695981039346656037)
+
+static bool aot_entry_index_extent(const uint8_t *file, uint64_t page_bytes,
+        const page_info_array_t *pages, uint32_t *count)
+{
+    const uint8_t *end = (const uint8_t *)pages;
+    uint64_t available = end - (file + page_bytes);
+    const uint8_t *footer;
+
+    *count = 0;
+    if (!available) {
+        return true;
+    }
+    if (available < sizeof(aot_entry_index_footer)) {
+        return false;
+    }
+    footer = end - sizeof(aot_entry_index_footer);
+    if (ldq_le_p(footer + offsetof(aot_entry_index_footer, magic)) !=
+            AOT_ENTRY_INDEX_MAGIC) {
+        return false;
+    }
+    *count = ldl_le_p(footer + offsetof(aot_entry_index_footer, count));
+    return (uint64_t)*count * sizeof(uint64_t) ==
+           available - sizeof(aot_entry_index_footer);
+}
+
+AOTEntryIndex aot_read_entry_index(const uint8_t *file,
+                                   const page_info_array_t *pages)
+{
+    AOTEntryIndex index = { 0 };
+    uint64_t page_bytes, previous = 0;
+    uint64_t checksum = AOT_ENTRY_INDEX_CHECKSUM_SEED;
+    uint32_t count;
+
+    if (!aot_page_data_size(file, pages, &page_bytes) ||
+            !aot_entry_index_extent(file, page_bytes, pages, &count) ||
+            !count) {
+        return index;
+    }
+    const uint8_t *footer = (const uint8_t *)pages -
+                            sizeof(aot_entry_index_footer);
+    if (ldl_le_p(footer + offsetof(aot_entry_index_footer, version)) !=
+            AOT_ENTRY_INDEX_VERSION) {
+        return index;
+    }
+    const uint8_t *keys = file + page_bytes;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t key = ldq_le_p(keys + (size_t)i * sizeof(key));
+
+        if (i && key <= previous) {
+            return index;
+        }
+        checksum = aot_entry_index_checksum(checksum, key);
+        previous = key;
+    }
+    if (checksum == ldq_le_p(footer +
+                            offsetof(aot_entry_index_footer, checksum))) {
+        index = (AOTEntryIndex) { .keys = keys, .count = count };
+    }
+    return index;
+}
+
+bool aot_entry_index_contains(const AOTEntryIndex *index, uint64_t fingerprint)
+{
+    uint32_t low = 0, high = index->count;
+
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        uint64_t key = ldq_le_p(index->keys + (size_t)middle * sizeof(key));
+
+        if (key == fingerprint) {
+            return true;
+        }
+        if (key < fingerprint) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return false;
+}
+
+static int aot_entry_key_compare(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+
+    return (x > y) - (x < y);
+}
+
+uint64_t aot_tu_entry_key(uint32_t page_hash, unsigned offset,
+                         uint64_t cs_base, uint32_t flags, uint32_t cflags)
+{
+    return qemu_xxhash64_4(page_hash, offset, cs_base,
+                          ((uint64_t)flags << 32) | cflags);
+}
+
+/* Index the final records, after any trimming, reconstruction or merge. */
+static bool aot_collect_tu_entries(const uint8_t *file,
+        const page_info_array_t *pages, GArray *out, bool direct)
+{
+    g_autoptr(GHashTable) refs = g_hash_table_new_full(aot_layout_tu_ref_hash,
+            aot_layout_tu_ref_equal, g_free, NULL);
+
+    for (uint32_t i = 0; i < pages->page_count; i++) {
+        const page_head *page =
+            (const void *)(file + pages->pages[i].file_offset);
+        const uint8_t *record = (const uint8_t *)(page + 1) + TARGET_PAGE_SIZE;
+
+        for (uint32_t j = 0; j < page->tb_count; j++) {
+            if (ldl_le_p(record) == AOT_TU_REF_MAGIC) {
+                const aot_tu_ref *ref = (const void *)record;
+                AOTLayoutTURefKey key = { ref->tu_id, ref->anchor_delta };
+
+                if (!g_hash_table_insert(refs, g_memdup2(&key, sizeof(key)),
+                                         GUINT_TO_POINTER(i + 1))) {
+                    return false;
+                }
+                record += sizeof(*ref);
+            } else {
+                const aot_tu_head *tu = (const void *)record;
+                record += tu->tu_sum_size;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < pages->page_count; i++) {
+        const page_head *page =
+            (const void *)(file + pages->pages[i].file_offset);
+        const uint8_t *record = (const uint8_t *)(page + 1) + TARGET_PAGE_SIZE;
+
+        for (uint32_t j = 0; j < page->tb_count; j++) {
+            if (ldl_le_p(record) == AOT_TU_REF_MAGIC) {
+                record += sizeof(aot_tu_ref);
+                continue;
+            }
+            const aot_tu_head *tu = (const void *)record;
+            const aot_tu_page *deps = (const void *)(tu + 1);
+            const aot_block *blocks = (const void *)(deps + tu->page_count);
+            uint64_t anchor = tu->first_pc & TARGET_PAGE_MASK;
+
+            for (uint32_t k = 0; k < tu->tb_count; k++) {
+                uint64_t member = blocks[k].pc;
+                uint32_t source = i;
+                uint64_t delta = anchor - (member & TARGET_PAGE_MASK);
+                unsigned offset = member & ~TARGET_PAGE_MASK;
+
+                if (delta) {
+                    AOTLayoutTURefKey key = { tu->tu_id, (int64_t)delta };
+                    uint32_t id = GPOINTER_TO_UINT(g_hash_table_lookup(refs,
+                                                                       &key));
+
+                    if (!id) {
+                        return false;
+                    }
+                    source = id - 1;
+                }
+                if (direct) {
+                    AOTTUEntry entry = {
+                        .key = aot_tu_entry_key(pages->pages[source].page_hash,
+                            offset, blocks[k].cs_base, blocks[k].flags,
+                            blocks[k].cflags),
+                        .anchor = i,
+                        .source = source,
+                        .record_offset = record - (const uint8_t *)page,
+                        .member = k,
+                    };
+                    g_array_append_val(out, entry);
+                } else {
+                    const page_head *entry_page = (const void *)(file +
+                        pages->pages[source].file_offset);
+                    uint64_t fingerprint = aot_entry_fingerprint(
+                        (const uint8_t *)(entry_page + 1), offset);
+                    g_array_append_val(out, fingerprint);
+                }
+            }
+            record += tu->tu_sum_size;
+        }
+    }
+    return true;
+}
+
+static int aot_tu_entry_compare(const void *ap, const void *bp)
+{
+    const AOTTUEntry *a = ap, *b = bp;
+
+    if (a->key != b->key) {
+        return (a->key > b->key) - (a->key < b->key);
+    }
+    if (a->anchor != b->anchor) {
+        return (a->anchor > b->anchor) - (a->anchor < b->anchor);
+    }
+    return (a->record_offset > b->record_offset) -
+           (a->record_offset < b->record_offset);
+}
+
+/* The loader calls this only after validating the mapped file's layout. */
+bool aot_build_tu_direct_index(AOTTUDirectIndex *index, const uint8_t *file,
+                               const page_info_array_t *pages)
+{
+    g_autoptr(GArray) entries = g_array_new(false, false, sizeof(AOTTUEntry));
+    unsigned bits = 8;
+
+    if (!aot_collect_tu_entries(file, pages, entries, true) || !entries->len) {
+        return false;
+    }
+    while (bits < 18 && entries->len > (8U << bits)) {
+        bits++;
+    }
+    uint32_t count = 1U << bits;
+    uint32_t *bucket = g_try_new0(uint32_t, count + 1);
+    g_autofree uint32_t *next = g_try_new(uint32_t, count);
+    AOTTUEntry *ordered = g_try_new(AOTTUEntry, entries->len);
+
+    if (!bucket || !next || !ordered) {
+        g_free(bucket);
+        g_free(ordered);
+        return false;
+    }
+    unsigned shift = 64 - bits;
+    const AOTTUEntry *input = (const void *)entries->data;
+
+    /* Partition by the same high bits that will be used for lookup. This
+     * sorts only small groups, instead of comparing unrelated records. */
+    for (uint32_t i = 0; i < entries->len; i++) {
+        bucket[(input[i].key >> shift) + 1]++;
+    }
+    for (uint32_t b = 0; b < count; b++) {
+        next[b] = bucket[b];
+        bucket[b + 1] += bucket[b];
+    }
+    for (uint32_t i = 0; i < entries->len; i++) {
+        uint32_t b = input[i].key >> shift;
+
+        ordered[next[b]++] = input[i];
+    }
+    for (uint32_t b = 0; b < count; b++) {
+        uint32_t first = bucket[b], end = bucket[b + 1];
+
+        if (end - first > 32) {
+            qsort(ordered + first, end - first, sizeof(*ordered),
+                  aot_tu_entry_compare);
+            continue;
+        }
+        /* The input order already breaks ties in page/record order. */
+        for (uint32_t i = first + 1; i < end; i++) {
+            AOTTUEntry entry = ordered[i];
+            uint32_t j = i;
+
+            while (j > first && ordered[j - 1].key > entry.key) {
+                ordered[j] = ordered[j - 1];
+                j--;
+            }
+            ordered[j] = entry;
+        }
+    }
+    *index = (AOTTUDirectIndex) {
+        .pages = pages,
+        .entries = ordered,
+        .bucket = bucket,
+        .shift = shift,
+    };
+    return true;
+}
+
+/*
+ * The caller has written page-info after the page records. Insert the index
+ * before it, leaving the page offsets and the EOF-relative metadata intact.
+ */
+static bool aot_save_entry_index(int page_num)
+{
+    size_t info_size;
+    off_t end = ftello(out_tb_file);
+    const uint8_t *file;
+    bool success = false;
+    g_autoptr(GArray) keys = g_array_new(false, false, sizeof(uint64_t));
+    g_autofree void *info_copy = NULL;
+    aot_entry_index_footer footer = {
+        .magic = AOT_ENTRY_INDEX_MAGIC,
+        .version = AOT_ENTRY_INDEX_VERSION,
+        .checksum = AOT_ENTRY_INDEX_CHECKSUM_SEED,
+    };
+
+    if (end < 0 || !aot_page_info_size(page_num, &info_size) ||
+            (uint64_t)end < info_size || fflush(out_tb_file) == EOF) {
+        return false;
+    }
+    file = mmap(NULL, end, PROT_READ, MAP_PRIVATE, fileno(out_tb_file), 0);
+    if (file == MAP_FAILED) {
+        return false;
+    }
+    const page_info_array_t *pages = (const void *)(file + end - info_size);
+    if (pages->page_count == page_num &&
+            aot_collect_tu_entries(file, pages, keys, false)) {
+        info_copy = g_memdup2(pages, info_size);
+    }
+    munmap((void *)file, end);
+    if (!info_copy) {
+        return false;
+    }
+
+    g_array_sort(keys, aot_entry_key_compare);
+    for (guint i = 0; i < keys->len; i++) {
+        uint64_t key = g_array_index(keys, uint64_t, i);
+
+        if (!footer.count || key != g_array_index(keys, uint64_t,
+                                                   footer.count - 1)) {
+            g_array_index(keys, uint64_t, footer.count++) = key;
+            footer.checksum = aot_entry_index_checksum(footer.checksum, key);
+        }
+    }
+    success = fseeko(out_tb_file, end - info_size, SEEK_SET) == 0 &&
+        fwrite(keys->data, sizeof(uint64_t), footer.count, out_tb_file) ==
+            footer.count &&
+        fwrite(&footer, sizeof(footer), 1, out_tb_file) == 1 &&
+        fwrite(info_copy, info_size, 1, out_tb_file) == 1;
+    return success;
+}
+
 bool save_aot_tail(int page_num, int tb_num, uint32_t aot_mode)
 {
     struct aot_tail tail = { 0 };
@@ -481,6 +881,11 @@ bool save_aot_tail(int page_num, int tb_num, uint32_t aot_mode)
         tail.helper_addr[i - LOAD_HELPER_BEGIN - 1] = relkind_to_fixup_addr[i];
     }
     snprintf(tail.aot_version, sizeof(tail.aot_version), "%s", AOT_VERSION);
+    if (option_aot_hot && (aot_mode & AOT_USER) && aot_tu_enabled() &&
+            !aot_save_entry_index(page_num)) {
+        fprintf(stderr, "[AOT] Failed to write hot entry index\n");
+        return false;
+    }
     if (fwrite(&tail, sizeof(aot_tail), 1, out_tb_file) != 1) {
         fprintf(stderr, "[AOT] Failed to write file tail\n");
         return false;
@@ -623,6 +1028,8 @@ static bool aot_reloc_slots_valid(const aot_rel *rel)
     case LOAD_GUEST_ADDR:
     case LOAD_GUEST_ADDR32:
         return rel->rel_slots_num == 2 || rel->rel_slots_num == 3;
+    case LOAD_GUEST_PAGE_ADDR:
+        return rel->rel_slots_num == 1 || rel->rel_slots_num == 2;
     case SC_TABLE_BEGIN ... SC_TABLE_END:
         return rel->rel_slots_num == 2;
     case LOAD_BY_GUEST_ADDR_CPU_NEG_ITLB:
@@ -1589,12 +1996,13 @@ static bool aot_native_complete_layout_valid(const aot_tu_head *tu,
 }
 
 static bool aot_native_layout_valid(const aot_tu_head *tu,
-                                    const aot_block *blocks)
+        const aot_block *blocks, bool *has_native_core)
 {
     const uint8_t *code = (const uint8_t *)(blocks + tu->tb_count);
     uint64_t code_size = blocks[0].tu_size;
     const aot_rel *rels = (const void *)(code + code_size);
     uint64_t original_end = 0;
+    bool native_core = false;
     for (uint32_t j = 0; j < tu->rel_count; j++) {
         if (rels[j].kind != AOT_NATIVE_ENTRY &&
             rels[j].kind != AOT_NATIVE_CALL &&
@@ -1613,6 +2021,7 @@ static bool aot_native_layout_valid(const aot_tu_head *tu,
         if (owners != 1) {
             return false;
         }
+        native_core |= rels[j].kind == AOT_NATIVE_CORE;
     }
     for (uint32_t i = 0; i < tu->tb_count; i++) {
         original_end = MAX(original_end, blocks[i].tc.offset_in_tu +
@@ -1699,7 +2108,13 @@ static bool aot_native_layout_valid(const aot_tu_head *tu,
             }
         }
     }
-    return aot_native_complete_layout_valid(tu, blocks, original_end);
+    if (!aot_native_complete_layout_valid(tu, blocks, original_end)) {
+        return false;
+    }
+    if (has_native_core && native_core) {
+        *has_native_core = true;
+    }
+    return true;
 }
 #endif
 
@@ -1723,6 +2138,25 @@ static bool aot_hras_call_loads_valid(const aot_block *block,
         const aot_rel *rel = &rels[i];
         uint32_t words[3];
         uint64_t start = member_start + (uint64_t)rel->tc_offset;
+        if (rel->kind == LOAD_GUEST_PAGE_ADDR) {
+            uint64_t member_size = (uint64_t)block->ir2_num * 4;
+            uint64_t width = (uint64_t)rel->rel_slots_num * 4;
+
+            if (!aot_reloc_slots_valid(rel) || (start & 3) ||
+                start > code_size || width > code_size - start ||
+                rel->tc_offset > member_size ||
+                width > member_size - rel->tc_offset) {
+                return false;
+            }
+            memcpy(words, code + start, width);
+            unsigned rd = words[0] & 31;
+            if (!rd || (words[0] & 0xfe000000U) != 0x14000000U ||
+                (rel->rel_slots_num == 2 &&
+                 (words[1] & 0xfe00001fU) != (0x16000000U | rd))) {
+                return false;
+            }
+            continue;
+        }
         if (rel->kind != LOAD_HRAS_CALL_HELPER &&
             rel->kind != LOAD_HRAS_CALL_RET0_ADDR &&
             rel->kind != LOAD_HRAS_FSHT_BASE &&
@@ -1758,6 +2192,59 @@ static bool aot_hras_call_loads_valid(const aot_block *block,
             (words[2] & 0xfe000000U) != 0x16000000U ||
             (words[2] & 31) != rd) return false;
     }
+    return true;
+}
+
+/* An outlined conditional check belongs to the branch's source member,
+ * even though it is stored after the final member body. Its two writable
+ * sites must stay in that shared tail and must not alias a preceding exit. */
+static bool aot_hot_exit_valid(const aot_block *block, int edge,
+        const uint8_t *code, uint64_t code_size, uint64_t tail_start,
+        uint64_t *previous_end)
+{
+    uint16_t jump = block->jmp_insn_offset[edge];
+    uint16_t reset = block->jmp_reset_offset[edge];
+    uint16_t patch = block->tu_generation_offset_patch[edge];
+    uint16_t cp = block->jmp_cp_data[edge];
+    uint64_t slot = block->tc.offset_in_tu + jump;
+
+    if (jump == TB_JMP_OFFSET_INVALID) {
+        return patch == TB_JMP_OFFSET_INVALID;
+    }
+    if (slot < tail_start) {
+        return patch == TB_JMP_OFFSET_INVALID ||
+               (block->tc.offset_in_tu + patch + 8 <= tail_start &&
+                patch + 8U <= (uint64_t)block->ir2_num * 4);
+    }
+    uint64_t cp_bytes = (cp & TB_JMP_CP_DATA_OFF) * 4U;
+    if (block->last_ir1_type != IR1_TYPE_BRANCH || (jump & 3) ||
+        reset != jump + 8U || slot + 8 > code_size ||
+        (cp & ~TB_JMP_CP_DATA_OFF) != TB_JMP_CP_DATA_VALID ||
+        cp_bytes < 8 || cp_bytes > slot - tail_start ||
+        slot - cp_bytes < *previous_end) {
+        return false;
+    }
+    uint32_t words[2];
+    memcpy(words, code + slot, sizeof(words));
+    /* With no local IRQ branch to skip, the compact link starts with a
+     * NOP and falls through to the first instruction of the normal exit.
+     * The linker saves both words in this case and restores them on unlink. */
+    if (block->link_opt[edge] == 1 ? words[0] != 0x03400000 :
+        (block->link_opt[edge] != 0 ||
+         words[0] != 0x50000800 || words[1] != 0x03400000)) {
+        return false;
+    }
+    if (patch != TB_JMP_OFFSET_INVALID) {
+        if (block->tc.offset_in_tu + patch != slot - cp_bytes) {
+            return false;
+        }
+        memcpy(words, code + slot - cp_bytes, sizeof(words));
+        /* LU12I.W $a0, 0; ORI $a0, $a0, 0 (unlinked generation slot). */
+        if (words[0] != 0x14000004 || words[1] != 0x03800084) {
+            return false;
+        }
+    }
+    *previous_end = slot + 8;
     return true;
 }
 
@@ -1811,7 +2298,8 @@ static bool aot_ras_tp_relocs_valid(const aot_block *block,
     return !block->inst_ptr_offset || (source_count == 1 && repair_count == 1);
 }
 
-bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
+bool validate_aot_layout_with_native_core(const void *mem_ptr,
+        uint64_t file_size, bool *has_native_core)
 {
     size_t page_info_size;
     const uint8_t *file = mem_ptr;
@@ -1821,6 +2309,7 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
     uint64_t expected_offset = 0;
     const uint32_t min_page_size = sizeof(page_head) + TARGET_PAGE_SIZE;
     bool tu_format;
+    bool native_core = false;
 
     if (file_size < sizeof(aot_tail)) {
         return false;
@@ -1841,7 +2330,12 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
 
     tu_format = (tail->flags &
             (UINT64_C(1) << AOT_TU_FLAG_BIT)) != 0;
-    page_data_size = (const uint8_t *)info_array - file;
+    uint32_t entry_count;
+    if (!aot_page_data_size(file, info_array, &page_data_size) ||
+            !aot_entry_index_extent(file, page_data_size, info_array,
+                                    &entry_count)) {
+        return false;
+    }
     for (uint32_t i = 0; i < info_array->page_count; i++) {
         uint64_t offset = info_array->pages[i].file_offset;
         uint64_t record_offset;
@@ -1911,7 +2405,9 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
                         tu->page_count == 0 ||
                         tu->page_count > AOT_TU_MAX_PAGES ||
                         !tu->tu_id ||
-                        tu->reserved != 0 ||
+                        (tu->tier_info &&
+                         (tu->tier_info & AOT_TU_TIER_MASK) != AOT_TU_TIER_COLD &&
+                         (tu->tier_info & AOT_TU_TIER_MASK) != AOT_TU_TIER_HOT) ||
                         __builtin_mul_overflow((size_t)tu->page_count,
                             sizeof(*tu_pages), &page_bytes) ||
                         __builtin_mul_overflow((size_t)tu->tb_count,
@@ -1970,6 +2466,13 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
                             (unsigned long long)minimum_size, tu->tu_sum_size);
                     return false;
                 }
+                uint64_t hot_tail = tu->tier_info & ~AOT_TU_TIER_MASK;
+                uint64_t previous_tail_exit = hot_tail;
+                if (tu->tier_info &&
+                    (!hot_tail || hot_tail > blocks[0].tu_size ||
+                     hot_tail < blocks[tu->tb_count - 1].tc.offset_in_tu)) {
+                    return false;
+                }
                 expected_size = minimum_size;
                 for (uint32_t j = 0; j < tu->tb_count; j++) {
                     uint64_t ir2_end;
@@ -2017,7 +2520,7 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
                                 ((patch & 3) ||
                                  __builtin_add_overflow((uint64_t)patch,
                                      UINT64_C(8), &patch_end) ||
-                                 patch_end > block_ir2_size ||
+                                 (patch_end > block_ir2_size && !hot_tail) ||
                                  !aot_ras_tp_generation_patch_valid(&blocks[j],
                                      patch, blocks[j].tc.offset_in_tu,
                                      tail->aot_tu_codegen_flags))) {
@@ -2063,6 +2566,16 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
                             blocks[0].tu_size, blocks[j].tc.offset_in_tu)) {
                         return false;
                     }
+                    for (int k = 0; hot_tail && k < 2; k++) {
+                        if (!aot_hot_exit_valid(&blocks[j], k,
+                                (const uint8_t *)blocks + block_bytes,
+                                blocks[0].tu_size, hot_tail,
+                                &previous_tail_exit)) {
+                            fprintf(stderr, "[AOT] Layout: invalid outlined exit "
+                                    "page=%u block=%u edge=%d\n", i, j, k);
+                            return false;
+                        }
+                    }
                     if (!aot_ras_tp_code_valid(&blocks[j],
                             (const uint8_t *)blocks + block_bytes,
                             tail->aot_tu_codegen_flags) ||
@@ -2079,7 +2592,7 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
                         return false;
                     }
                 }
-                if (!aot_native_layout_valid(tu, blocks)) {
+                if (!aot_native_layout_valid(tu, blocks, &native_core)) {
                     fprintf(stderr, "[AOT] Layout: invalid native leaf metadata\n");
                     return false;
                 }
@@ -2158,8 +2671,19 @@ bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
         expected_offset = page_end;
     }
 
-    return expected_offset == page_data_size &&
-        (!tu_format || validate_aot_tu_references(file, info_array));
+    if (expected_offset != page_data_size ||
+            (tu_format && !validate_aot_tu_references(file, info_array))) {
+        return false;
+    }
+    if (has_native_core) {
+        *has_native_core = native_core;
+    }
+    return true;
+}
+
+bool validate_aot_layout(const void *mem_ptr, uint64_t file_size)
+{
+    return validate_aot_layout_with_native_core(mem_ptr, file_size, NULL);
 }
 
 static uint32_t hash_5_to_32(uint32_t a, uint32_t b, uint32_t c, uint32_t d,
@@ -2208,10 +2732,14 @@ static uint32_t hash_func(uint32_t pc, uint32_t code1, uint32_t code2,
 
 uint32_t get_page_hash(uint32_t *guest_code)
 {
-    uint32_t hash = hash_5_to_32(guest_code[2], guest_code[307],
-            guest_code[1009], guest_code[731], guest_code[881]);
-    return hash_func(hash, guest_code[683], guest_code[543],
-            guest_code[1023], guest_code[0]);
+    /* For the direct index, sample RAM before locking the code page. This
+     * is only a candidate key; every byte is compared with the locks held. */
+    uint32_t hash = hash_5_to_32(qatomic_read(&guest_code[2]),
+            qatomic_read(&guest_code[307]), qatomic_read(&guest_code[1009]),
+            qatomic_read(&guest_code[731]), qatomic_read(&guest_code[881]));
+    return hash_func(hash, qatomic_read(&guest_code[683]),
+            qatomic_read(&guest_code[543]), qatomic_read(&guest_code[1023]),
+            qatomic_read(&guest_code[0]));
 }
 
 uint64_t get_page_fingerprint(const void *guest_code)

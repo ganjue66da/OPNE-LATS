@@ -37,6 +37,9 @@
 #endif
 #include "latx/include/latx-ras.h"
 #include "latx/include/latx-config.h"
+#ifdef CONFIG_SOFTMMU
+#include "latx/include/latx-hotness-sys.h"
+#endif
 #include "latx/include/latx-options.h"
 #include "latx/include/latx-shadow-htable.h"
 #include "latx/include/latx-misc.h"
@@ -1126,6 +1129,11 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
     }
     did_flush = true;
 
+#ifdef CONFIG_SOFTMMU
+    /* Capture the live TB table before resetting it. */
+    aot_save_on_tb_flush(-1);
+#endif
+
     CPU_FOREACH(cpu) {
         if (option_rastoptp) latxs_flush_soft_ras(cpu);
         tcg_flush_jmp_cache(cpu);
@@ -1139,6 +1147,9 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
         qht_reset_size(&tb_ctx.htable[i], tb_htable_initial_capacity());
     }
     flaged_shadow_htable_reset();
+#ifdef CONFIG_SOFTMMU
+    latxs_hot_flush();
+#endif
     tb_remove_all();
 
     tcg_region_reset_all();
@@ -1161,7 +1172,6 @@ static void do_tb_flush_mtcc(CPUState *cpu, run_on_cpu_data data)
     uint32_t count = data.host_ulong & (uint64_t)0xffffffff;
     uint32_t mtcc_id = (data.host_ulong >> 32) & (uint64_t)0xffffffff;
 
-    aot_save_on_tb_flush(mtcc_id);
     bool did_flush = false;
 
     mmap_lock();
@@ -1170,6 +1180,8 @@ static void do_tb_flush_mtcc(CPUState *cpu, run_on_cpu_data data)
         goto done;
     }
     did_flush = true;
+
+    aot_save_on_tb_flush(mtcc_id);
 
 #ifdef CONFIG_LATX_PRINT
     printf("%s tb flush mtcc %d count %d\n", __func__,
@@ -1193,6 +1205,9 @@ static void do_tb_flush_mtcc(CPUState *cpu, run_on_cpu_data data)
 
     qht_reset_size(&tb_ctx.htable[mtcc_id], tb_htable_initial_capacity());
     flaged_shadow_htable_reset_mtcc(mtcc_id);
+#ifdef CONFIG_SOFTMMU
+    latxs_hot_flush();
+#endif
 #if !defined(CONFIG_USER_ONLY)
     tb_remove_mtcc(mtcc_id);
 #endif
@@ -1220,7 +1235,10 @@ void tb_flush(CPUState *cpu)
     if (tcg_enabled()) {
         unsigned tb_flush_count = qatomic_read(&tb_ctx.tb_flush_count);
 
-        if (cpu_in_serial_context(cpu)) {
+        /* A save can fork, so defer it until the caller has left RCU. */
+        if (cpu_in_serial_context(cpu) &&
+            (!option_sys_aot || !option_aot_save || !option_aot_fork ||
+             get_ptr_rcu_reader()->depth == 0)) {
             do_tb_flush(cpu, RUN_ON_CPU_HOST_INT(tb_flush_count));
         } else {
             async_safe_run_on_cpu(cpu, do_tb_flush,
@@ -1419,6 +1437,10 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     latxs_ras_unlink_target_locked(tb);
     qemu_spin_unlock(&tb->jmp_lock);
 
+#ifdef CONFIG_SOFTMMU
+    latxs_hot_invalidate(tb);
+#endif
+
     /* CF_INVALID must be visible before either jump cache is cleared. */
     tb_jmp_cache_inval_tb(tb);
 
@@ -1508,6 +1530,17 @@ void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr)
     }
 }
 
+#ifdef CONFIG_SOFTMMU
+void tb_phys_invalidate_for_promotion(TranslationBlock *tb)
+{
+    assert(cpu_in_exclusive_context(current_cpu));
+    assert(tb_page_addr0(tb) != (tb_page_addr_t)-1);
+    tb_lock_pages(tb);
+    do_tb_phys_invalidate(tb, true);
+    tb_unlock_pages(tb);
+}
+#endif
+
 /*
  * Add a new TB and link it to the physical page tables.
  * Called with mmap_lock held for user-mode emulation.
@@ -1566,7 +1599,8 @@ re_insert:
     return tb;
 }
 
-TranslationBlock *aot_tb_link_page(TranslationBlock *tb, bool keep_hras_private)
+TranslationBlock *aot_tb_link_page(TranslationBlock *tb,
+                                           bool keep_local)
 {
     void *existing_tb = NULL;
     uint32_t h;
@@ -1591,9 +1625,9 @@ TranslationBlock *aot_tb_link_page(TranslationBlock *tb, bool keep_hras_private)
 
     /* remove TB from the page(s) if we couldn't insert it */
     if (unlikely(existing_tb)) {
-        if (keep_hras_private) {
-            /* The proved paired ordinary TU owns this local continuation.
-             * Keep its page/edge registration and the old canonical key. */
+        if (keep_local) {
+            /* This TU's internal edges still reach this member. Keep its
+             * page registration and leave the old canonical key intact. */
             g_assert(tb_is_tu(tb));
             qatomic_set(&tb->s_data->tu_tb_mode, TU_TB_MODE_PRIVATE);
             return existing_tb;
@@ -1831,7 +1865,7 @@ tb_invalidate_phys_page_range__locked(struct page_collection *pages,
     uint32_t mtcc_id = 0;
 
 #ifdef CONFIG_LATX_TU
-    /* Any byte in this physical source page can change the appended CORE. */
+    /* A write can change an appended native core or a saved CALL proof. */
     for (mtcc_id = 0; mtcc_id < n_mtcc; ++mtcc_id) {
         while (p->native_source_owners[mtcc_id]) {
             NativeSourceOwner *link = p->native_source_owners[mtcc_id];

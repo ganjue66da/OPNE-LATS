@@ -33,8 +33,11 @@ c = r'''
 #include <stdlib.h>
 static int option_tu_hras, option_cross_page_tu, option_tucp_fast;
 static int option_intb_njc, warnings;
-static int jit_requested = 1;
+static int option_tiered, option_rastoptp, option_soft_ras;
+static bool jit_requested = true, aot_pages, llvm_codegen;
 static bool jit_tu_requested(void) { return jit_requested; }
+static bool aot_cross_page_tu_enabled(void) { return aot_pages; }
+static bool aot_llvm_codegen_enabled(void) { return llvm_codegen; }
 #define error_report(...) (++warnings)
 #define warn_report(...) (++warnings)
 '''
@@ -122,7 +125,7 @@ static int explore(ADDRX next_pc)
 /* Compile the actual indirect CALL hint condition, including any CPU gate. */
 #define HF_CS64_MASK (1u << 15)
 #define HF_CPL_MASK 3u
-static int option_rastoptp, option_soft_ras, option_aot_save, in_aot_translate;
+static int option_aot_save, in_aot_translate;
 static bool latxs_hras_jit_translate(const TranslationBlock *tb)
 { (void)tb; return !in_aot_translate && !option_aot_save; }
 static bool latxs_hras_aot_translate(void) { return false; }
@@ -266,7 +269,27 @@ c += r'''
     jit_requested = 0; option_tu_hras = 2; warnings = 0;
     latxs_options_check_tu_hras();
     assert(option_tu_hras == 0 && warnings == 1);
-    jit_requested = 1;
+
+    /* Cached native TUs use file dependencies in place of JIT page tracking. */
+    option_cross_page_tu = 0;
+    option_rastoptp = option_soft_ras = 1;
+    aot_pages = true;
+    option_tu_hras = 2; warnings = 0;
+    latxs_options_check_tu_hras();
+    assert(option_tu_hras == 2 && warnings == 0);
+
+    option_tucp_fast &= ~TUCPFAST_DIRECT_CHECK;
+    latxs_options_check_tu_hras();
+    assert(option_tu_hras == 0 && warnings == 1);
+    option_tucp_fast = 63;
+    llvm_codegen = true;
+    option_tu_hras = 2; warnings = 0;
+    latxs_options_check_tu_hras();
+    assert(option_tu_hras == 0 && warnings == 1);
+
+    llvm_codegen = aot_pages = false;
+    option_cross_page_tu = 9;
+    jit_requested = true;
     for (int cross = 0; cross < 2; cross++) {
         for (int valid = 0; valid < 2; valid++) {
             cross_enabled = cross; mapped = valid; creates = pushes = 0;
@@ -457,7 +480,7 @@ range_c = r'''
 #include <stdlib.h>
 typedef int IR2_OPCODE;
 enum { LISA_LABEL, LISA_X86_INST, LISA_TU_SPLIT, LISA_PROFILE,
-       LISA_BEQ, LISA_BNE, LISA_ADD_D, LISA_BLT, LISA_BGE };
+       LISA_BEQ, LISA_BNE, LISA_ADD_D, LISA_BLT, LISA_BGE, LISA_BEQZ, LISA_BNEZ };
 static unsigned option_irq_outline;
 typedef struct { int id; bool is_label; } IR2_OPND;
 typedef struct { IR2_OPCODE opcode; IR2_OPND target; } IR2_INST;
@@ -486,6 +509,7 @@ static bool latxs_hras_direct_checks_fit(uint32_t count, void *const *calls,
 static int preflight(int target, bool has_inline_hras_call)
 {
     TRANSLATION_DATA *td = &data;
+    bool aot_call_outline = false;
     int *label_pos = malloc(2 * sizeof(int));
     int *label_pos_id = calloc(2, sizeof(int));
     assert(label_pos && label_pos_id);
@@ -515,23 +539,23 @@ int main(void)
         int opcode = checked_opcodes[which];
         instructions[5].opcode = opcode;
         positions[1] = 1 + 32767;
-        assert(tu_hras_njc_branches_fit(positions));
+        assert(tu_hras_njc_branches_fit(positions, false));
         positions[1]++;
-        assert(!tu_hras_njc_branches_fit(positions));
+        assert(!tu_hras_njc_branches_fit(positions, false));
         /* The first member of a 1024-CALL inline TU can reach this far. */
         positions[1] = 60000;
-        assert(!tu_hras_njc_branches_fit(positions));
+        assert(!tu_hras_njc_branches_fit(positions, false));
         /* An uninserted label retains the existing TU handling. */
         positions[1] = -1;
-        assert(tu_hras_njc_branches_fit(positions));
+        assert(tu_hras_njc_branches_fit(positions, false));
     }
     for (int i = 0; i < 32769; i++) instructions[i].opcode = LISA_ADD_D;
     data.ir2_cur_nr = 32770;
     instructions[32769] = (IR2_INST){ LISA_BNE, { 1, true } };
     positions[1] = 0;
-    assert(!tu_hras_njc_branches_fit(positions));
+    assert(!tu_hras_njc_branches_fit(positions, false));
     positions[1] = 1;
-    assert(tu_hras_njc_branches_fit(positions));
+    assert(tu_hras_njc_branches_fit(positions, false));
     /* A direct CALL must get its existing long-form retry first. */
     data.ir2_cur_nr = 1;
     instructions[0] = (IR2_INST){ LISA_BNE, { 1, true } };
@@ -592,7 +616,9 @@ local_c = r'''
 #define TU_TB_INDEX_TARGET 1
 #define TB_JMP_RESET_OFFSET_INVALID 65535
 static int option_tu_hras = 2, option_rastoptp = 1, option_soft_ras = 1;
-static int in_aot_translate, option_aot_save;
+static int in_aot_translate, option_aot_save, option_tiered, option_irq_backedge;
+static bool cross_page_aot;
+static bool aot_cross_page_tu_enabled(void) { return cross_page_aot; }
 struct Data { uintptr_t tu_jmp[2]; uint32_t tu_link_ins; };
 typedef struct {
     struct { void *ptr; uintptr_t offset_in_tu; } tc; struct Data *s_data;
@@ -601,8 +627,10 @@ typedef struct {
 } TranslationBlock;
 typedef struct { TranslationBlock *curr_tb; bool target_in_current_tu; } ExitTBContext;
 typedef struct { bool emitted_interrupt_check; } ExitTBEmitState;
-typedef struct { bool conditional; } IR1_INST;
+typedef struct { bool conditional; uint64_t pc, target; } IR1_INST;
 static bool ir1_is_branch(IR1_INST *branch) { return branch->conditional; }
+static uint64_t ir1_addr(IR1_INST *branch) { return branch->pc; }
+static uint64_t ir1_target_addr(IR1_INST *branch) { return branch->target; }
 static unsigned cursor;
 static uintptr_t get_current_inst_addr(TranslationBlock *tb)
 { return (uintptr_t)tb->tc.ptr + cursor * 4; }
@@ -611,7 +639,9 @@ static unsigned count;
 static void latxs_append_ir2_opnda(int opcode, int value)
 { assert(opcode == LISA_B && value == 0); count++; cursor++; }
 '''
-local_c += function(eob, 'static bool tu_hras_emit_local_irq_branch(')
+local_c += function(eob, 'static bool tu_local_irq_branch_eligible(')
+local_c += function(eob, 'static void tu_emit_fixed_target_branch(')
+local_c += function(eob, 'static bool tu_emit_local_irq_branch(')
 local_c += function(tu, 'static bool tu_hras_local_branches_fit(')
 # The saved instruction must use the same TU-relative address as relocation.
 start = tu.index('            tb->s_data->tu_link_ins =')
@@ -623,10 +653,10 @@ local_c += r'''
 #define TU_TRANSLATE_FALLBACK 7
 static unsigned finished;
 static void latxs_tr_fini(void) { finished++; }
-static int check_span(int code_nr)
+static int check_span(int code_nr, bool deferred_exits)
 {
 '''
-start = tu.index('    if (code_nr >= 0 && !tu_hras_local_branches_fit(code_nr))')
+start = tu.index('    if (code_nr >= 0 && (!tu_hras_local_branches_fit(code_nr) ||')
 local_c += tu[start:tu.index('\n#if !defined(CONFIG_TCG_REGION_TREE_ENABLE)', start)]
 local_c += r'''
     return 0;
@@ -640,11 +670,11 @@ int main(void)
         .jmp_reset_offset = { 65535, 65535 } };
     ExitTBContext ctx = { &tb, true };
     ExitTBEmitState state = { true };
-    IR1_INST branch = { true };
+    IR1_INST branch = { .conditional = true, .pc = 0x5000, .target = 0x4800 };
     /* No cacheline phase adds a NOP or another branch to this local edge. */
     for (unsigned phase = 0; phase < 128; phase += 4) {
         cursor = phase / 4; count = 0;
-        assert(tu_hras_emit_local_irq_branch(&ctx, &state, &branch, 1));
+        assert(tu_emit_local_irq_branch(&ctx, &state, &branch, 1));
         assert(count == 1 && cursor == phase / 4 + 1);
         assert(data.tu_jmp[1] == phase);
         assert(tb.jmp_insn_offset[1] == 65535 && tb.jmp_reset_offset[1] == 65535);
@@ -672,20 +702,41 @@ int main(void)
         case 11: tb.cs_base = 1; break;
         }
         cursor = 14; count = 0; data.tu_jmp[1] = 65535;
-        assert(!tu_hras_emit_local_irq_branch(&ctx, &state, &branch, id));
+        assert(!tu_emit_local_irq_branch(&ctx, &state, &branch, id));
         assert(count == 0 && cursor == 14 && data.tu_jmp[1] == 65535);
     }
+    /* The cached loop edge does not need runtime RAS or a relink slot. */
+    for (unsigned mask = 0; mask < 128; ++mask) {
+        option_tu_hras = option_rastoptp = option_soft_ras = 0;
+        in_aot_translate = !!(mask & 1); option_aot_save = !!(mask & 2);
+        option_tiered = !!(mask & 4); option_irq_backedge = !!(mask & 8);
+        cross_page_aot = !!(mask & 16); ctx.target_in_current_tu = !!(mask & 32);
+        state.emitted_interrupt_check = true;
+        branch.target = (mask & 64) ? 0x4800 : 0x5800;
+        branch.conditional = true;
+        tb.cs_base = 0; tb.flags = HF_CS64_MASK | HF_CPL_MASK;
+        cursor = 15; count = 0; data.tu_jmp[1] = 65535;
+        bool local = mask == 127;
+        assert(tu_emit_local_irq_branch(&ctx, &state, &branch, 1) == local);
+        assert(count == local && cursor == 15 + count);
+        assert(data.tu_jmp[1] == (local ? 60 : 65535));
+        assert(tb.jmp_insn_offset[1] == 65535 && tb.jmp_reset_offset[1] == 65535);
+        assert(tb.link_opt[1] == 0);
+    }
+    option_tiered = 0;
     /* Every pair of words in a TU of at most 2^25 words fits signed B26. */
     for (int mode = 1; mode <= 2; mode++) {
         option_tu_hras = mode; finished = 0;
-        assert(check_span((1 << 25) - 1) == 0);
-        assert(check_span(1 << 25) == 0);
-        assert(check_span((1 << 25) + 1) == TU_TRANSLATE_FALLBACK);
+        assert(check_span((1 << 25) - 1, false) == 0);
+        assert(check_span(1 << 25, false) == 0);
+        assert(check_span((1 << 25) + 1, false) == TU_TRANSLATE_FALLBACK);
         assert(finished == 1);
-        assert(check_span(-1) == 0); /* keep existing assembly error handling */
+        assert(check_span(-1, false) == 0); /* keep existing assembly error handling */
     }
     option_tu_hras = 0;
-    assert(check_span(INT32_MAX) == 0);
+    assert(check_span(INT32_MAX, false) == 0);
+    assert(check_span(1 << 25, true) == 0);
+    assert(check_span((1 << 25) + 1, true) == TU_TRANSLATE_FALLBACK);
     uint32_t code[32];
     for (unsigned i = 0; i < 32; i++) code[i] = i;
     tb.tc.ptr = &code[10]; tb.tc.offset_in_tu = 40;

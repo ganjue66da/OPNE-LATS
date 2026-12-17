@@ -17,6 +17,15 @@ void get_last_info(TranslationBlock *tb, IR1_INST *pir1);
 bool tu_parse_pending_use(TranslationBlock *tb);
 //#endif
 #ifdef CONFIG_LATX_TU
+#ifdef CONFIG_SOFTMMU
+typedef struct AOTCalleeFlagPage {
+    target_ulong vp;
+    tb_page_addr_t pp;
+} AOTCalleeFlagPage;
+
+const AOTCalleeFlagPage *aot_tu_callee_flag_pages(unsigned *count);
+bool latxs_tu_aot_cold_backedge(const TranslationBlock *tb);
+#endif
 /*
  * The reason why MAX_TB_IN_CACHE > MAX_TB_IN_TU is
  * TBs in TU sometimes need to translate next guest_pc
@@ -74,6 +83,10 @@ bool tu_parse_pending_use(TranslationBlock *tb);
 typedef struct TUControl {
     /* the numbers of TB in current TU */
     uint32_t tb_num;
+#ifdef CONFIG_SOFTMMU
+    /* AOT compiler output: end of guest bodies, before the shared tail. */
+    uint32_t aot_hot_tail_offset;
+#endif
     /* all ir1 number in current TU, which is used for calculate ir1 offset */
     uint32_t ir1_num_in_tu;
     /* all TB pointer in current TU  */
@@ -104,7 +117,7 @@ typedef struct TUControl {
     /* force to do tb flush */
     int force_tb_flush;
     struct {
-        int ef_valid; /* 0 = invalid, 1 = next */
+        int ef_valid; /* 0 = invalid, 1 = NEXT, 2 = system cold TARGET */
         int ef_use_imm;
         IR2_OPCODE ef_opcode;
         IR2_OPND ef_opnd0;
@@ -187,6 +200,12 @@ void tu_push_back(TranslationBlock *tb);
 TranslationBlock *tu_gen_code(CPUState *cpu, target_ulong pc,
                               target_ulong cs_base, uint32_t flags,
                               int cflags);
+typedef struct LatxsHotRecipe LatxsHotRecipe;
+TranslationBlock *tu_gen_code_static_tier(CPUState *cpu, target_ulong pc,
+        target_ulong cs_base, uint32_t flags, int cflags);
+TranslationBlock *tu_gen_code_hot(CPUState *cpu, target_ulong pc,
+        target_ulong cs_base, uint32_t flags, int cflags,
+        const LatxsHotRecipe *recipe);
 int translate_tu(CPUState *cpu, uint32 tb_num_in_tu,
                  TranslationBlock **tb_list);
 TranslationUnitPages *tb_build_pages_desc(TCGContext *tcg_ctx,
@@ -284,6 +303,11 @@ typedef AOTCrossPageTUResult (*AOTCrossPageTUVisitor)(
 bool retranslate_by_tu_cross_page(CPUState *cpu,
                             TranslationBlock **tb_templates, int tb_num,
                             AOTCrossPageTUVisitor visitor, void *opaque);
+bool retranslate_by_tu_owner_cross_page(CPUState *cpu,
+                            TranslationBlock **tb_templates, int tb_num,
+                            int seed_count,
+                            AOTCrossPageTUVisitor visitor, void *opaque);
+uint32_t latxs_aot_tu_tier_info(TranslationBlock **members, int count);
 #ifdef CONFIG_LATX_PROFILER
 void add_tu_profiler(TranslationBlock *tb);
 #endif

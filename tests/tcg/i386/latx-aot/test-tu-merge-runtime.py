@@ -21,6 +21,7 @@ import tempfile
 root = Path(__file__).resolve().parents[4]
 parser = argparse.ArgumentParser()
 parser.add_argument('--build', type=Path, default=root / 'build')
+parser.add_argument('--entry-index-only', action='store_true')
 args = parser.parse_args()
 build = args.build.resolve()
 subprocess.run(['ninja', '-C', str(build), '-j8'], check=True)
@@ -61,9 +62,10 @@ with tempfile.TemporaryDirectory(prefix='aot-tu-merge-runtime-') as directory:
     env = os.environ.copy()
     env['LD_LIBRARY_PATH'] = str(build / 'subprojects/slirp')
     env['AOT_TEST_DIR'] = str(work)
-    env['AOT_TEST_GROUPING'] = '1'
-    subprocess.run([str(work / 'test')], env=env, check=True, timeout=30)
-    env.pop('AOT_TEST_GROUPING')
+    if not args.entry_index_only:
+        env['AOT_TEST_GROUPING'] = '1'
+        subprocess.run([str(work / 'test')], env=env, check=True, timeout=30)
+        env.pop('AOT_TEST_GROUPING')
     test_args = [str(work / 'test'), '-L', str(root / 'pc-bios'),
                     '-machine', 'pc', '-accel', 'tcg,thread=single',
                     '-smp', '1', '-m', '128M', '-nodefaults',
@@ -71,6 +73,8 @@ with tempfile.TemporaryDirectory(prefix='aot-tu-merge-runtime-') as directory:
                     '-serial', 'none', '-monitor', 'none', '-S', '-latx',
                     'select,verbose=on,hamt=0,aotsys=0,tumode=jit,tucp=0x70f,'
                     'tucpfast=on,tucpgen=3']
+    if args.entry_index_only:
+        env['AOT_TEST_ENTRY_INDEX'] = '1'
     if env.get('AOT_TEST_GDB'):
         subprocess.run(['gdb', '-batch', '-ex', 'run', '-ex',
                         'thread apply all bt', '-ex', 'info registers',
@@ -83,6 +87,12 @@ with tempfile.TemporaryDirectory(prefix='aot-tu-merge-runtime-') as directory:
                             text=True)
     print(result.stdout, end='')
     result.check_returncode()
+    if args.entry_index_only:
+        assert 'PASS: persisted cross-page entry index' in result.stdout
+        subprocess.run(['python3', str(Path(__file__).with_name(
+            'check-cross-page-tu-format.py')), str(work / 'hot-index-sample'),
+            '--require-cross-page', '--require-entry-index'], env=env, check=True)
+        raise SystemExit(0)
     assert '5 TBs (deduplicated: 1)' in result.stdout
     test_args[-1] = test_args[-1].replace('tucpfast=on,tucpgen=3',
                                         'tucpfast=off,tucpgen=off')

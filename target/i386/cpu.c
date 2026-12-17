@@ -48,6 +48,9 @@
 #include "cpu-internal.h"
 #include "latx/include/latx-sys-env-init-func.h"
 #include "latx/include/latx-options.h"
+#ifdef CONFIG_SOFTMMU
+#include "latx/include/latx-hotness-sys.h"
+#endif
 #include "hamt-dmw.h"
 #include "hamt/hamt.h"
 
@@ -7535,6 +7538,10 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
 #endif /* !CONFIG_USER_ONLY */
     cpu_reset(cs);
 
+#ifdef CONFIG_SOFTMMU
+    /* Parent realization can resume a hotplugged vCPU. */
+    latxs_hot_init(cs);
+#endif
     xcc->parent_realize(dev, &local_err);
 
 out:
@@ -7559,6 +7566,9 @@ static void x86_cpu_unrealizefn(DeviceState *dev)
     error_free(cpu->invtsc_migration_blocker);
     cpu->invtsc_migration_blocker = NULL;
     cpu_remove_sync(CPU(dev));
+#ifdef CONFIG_SOFTMMU
+    latxs_hot_destroy(CPU(dev));
+#endif
 #if defined(__loongarch__) && defined(CONFIG_LATX_HACK_MEM)
     hamt_native_fault_clear(&cpu->env);
 #endif

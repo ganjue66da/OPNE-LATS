@@ -45,7 +45,8 @@ static void dune_kvm_cpu_set_ebase(struct dune_kvm_cpu *cpu,
         int cpuid, int code, const char *name,
         void *st, void *ed)
 {
-    assert((ed - st) < 512);
+    /* A handler ending at the next vector boundary fits this slot. */
+    assert((ed - st) <= VEC_SIZE);
     int offset = VEC_SIZE * code;
     memcpy(cpu->info.ebase + offset, st, ed - st);
     latx_perfmap_insert(cpu->info.ebase + offset, ed - st, name);

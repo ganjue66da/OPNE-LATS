@@ -50,6 +50,19 @@ static unsigned option_arch_opt=1;
 static AOTPageIndexEntry *hash_table;
 static uint32_t aot_hash_size;
 static void *in_tb_ptr;
+typedef uint64_t tb_page_addr_t;
+typedef struct {
+    uint64_t file_offset;
+    uint32_t file_generation;
+} AOTTUPageCache;
+static uint32_t aot_file_generation = 2;
+static AOTTUPageCache verified_page;
+static bool get_page_aot_tu_cache(tb_page_addr_t addr, AOTTUPageCache *cache)
+{
+    assert(addr == 0x1000);
+    *cache = verified_page;
+    return cache->file_generation != 0;
+}
 static bool aot_perf_enabled(void) { return false; }
 static uint64_t aot_perf_now_ns(void) { return 0; }
 static void aot_perf_record_lookup(bool a,uint32_t b,bool c,bool d,uint64_t e) {
@@ -66,11 +79,36 @@ static void *allocate(size_t alignment,size_t bytes) {
 '''
 for signature in ['static bool aot_load_file_prepare_hash(',
                   'static void aot_load_file_build_hash(',
-                  'static uint64_t find_page_with_hash(']:
+                  'static uint64_t find_page_with_hash(',
+                  'static bool aot_tu_source_matches(']:
     c += block(source, signature)+'\n'
 c += r'''
 #undef aligned_alloc
+static void check_tu_page_proof(void)
+{
+    struct {
+        page_head header;
+        uint8_t bytes[TARGET_PAGE_SIZE];
+    } file[2] = {0};
+    uint8_t ram[TARGET_PAGE_SIZE] = {0};
+
+    in_tb_ptr = file;
+    file[1].bytes[37] = 1;
+    verified_page = (AOTTUPageCache) {
+        .file_generation = aot_file_generation, .file_offset = 0,
+    };
+    assert(aot_tu_source_matches(&file[0].header, ram, 0x1000));
+    /* Another candidate expects different bytes at the same physical page. */
+    assert(!aot_tu_source_matches(&file[1].header, ram, 0x1000));
+    ram[37] = 1;
+    assert(aot_tu_source_matches(&file[1].header, ram, 0x1000));
+    /* The same file offset after a reload does not identify the old record. */
+    aot_file_generation++;
+    assert(!aot_tu_source_matches(&file[0].header, ram, 0x1000));
+}
+
 int main(void) {
+    check_tu_page_proof();
     unsigned sizes[]={0,1,2,3,5,63,64,65,129};
     const size_t stride=sizeof(page_head)+TARGET_PAGE_SIZE;
     for(unsigned test=0;test<sizeof(sizes)/sizeof(sizes[0]);test++) {

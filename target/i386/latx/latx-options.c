@@ -57,10 +57,19 @@ int option_tb_pcrel = 0;
 int option_page_pcrel = 0;
 int option_sys_aot;
 int option_aot_save;
+int option_aot_ijmp = 1;
+int option_tiered;
+int option_aot_hot;
+int option_aot_hot_layout;
+bool option_aot_hot_lookup;
+unsigned option_aot_coverage;
 int option_aot_fork = 0;
 int option_wait_aot = 0;
 int option_aot_load;
 int option_aot_tu_pretranslate;
+#ifdef CONFIG_SOFTMMU
+static bool aot_tu_pretranslate_explicit;
+#endif
 int option_aot_tu_pre_disasm;
 int option_aot_verify = 0;
 int option_aot_debug = 0;
@@ -68,6 +77,18 @@ int option_aot_gpr_highbits;
 int option_tu_gpr_highbits;
 int option_aot_cross_page_tu;
 int option_llvm_aot = 0;
+
+bool aot_llvm_codegen_enabled(void)
+{
+    const char *env = getenv("LATS_LLVM_AOT");
+
+    if (env) {
+        return env[0] != '\0' && strcmp(env, "0") != 0 &&
+               g_ascii_strcasecmp(env, "off") != 0 &&
+               g_ascii_strcasecmp(env, "false") != 0;
+    }
+    return option_llvm_aot != 0;
+}
 
 int option_tb_record = 0;
 const char *option_tb_record_path = NULL;
@@ -1011,9 +1032,32 @@ QemuOptsList qemu_latx_opts = {
             .type = QEMU_OPT_BOOL,
             .help = "load and save AOT TUs spanning multiple guest pages",
         }, {
+            .name = "tiered",
+            .type = QEMU_OPT_BOOL,
+            .help = "translate cold code as TBs and promote hot regions to TU",
+        }, {
+            .name = "aothot",
+            .type = QEMU_OPT_BOOL,
+            .help = "save admitted hot code (defaults to tiered; separate cache)",
+        }, {
+            .name = "aothotlayout",
+            .type = QEMU_OPT_BOOL,
+            .help = "require use of the cached layout "
+                    "(only off is supported for this legacy switch)",
+        }, {
+            .name = "aotcoverage",
+            .type = QEMU_OPT_NUMBER,
+            .help = "tiered native AOT user TB coverage, 0 to 100 percent "
+                    "(default: 0, saves only admitted hot code)",
+        }, {
+            .name = "aotijmp",
+            .type = QEMU_OPT_BOOL,
+            .help = "record indirect jump edges when saving AOT "
+                    "(default: off for native tiered hot AOT)",
+        }, {
             .name = "aotfork",
             .type = QEMU_OPT_BOOL,
-            .help = "fork AOT cache saves on code-cache flush (default: off)",
+            .help = "fork AOT saves on code-cache flush (default: on for tiered hot AOT)",
         }, {
             .name = "waitaot",
             .type = QEMU_OPT_BOOL,
@@ -1082,6 +1126,14 @@ QemuOptsList qemu_latx_opts = {
             .name = "aotsys",
             .type = QEMU_OPT_NUMBER,
             .help = "aot optimization",
+        }, {
+            .name = "aotsave",
+            .type = QEMU_OPT_BOOL,
+            .help = "save an AOT cache when aotsys is enabled",
+        }, {
+            .name = "aotload",
+            .type = QEMU_OPT_BOOL,
+            .help = "load an AOT cache when aotsys is enabled",
         }, {
             .name = "aotgprhb",
             .type = QEMU_OPT_BOOL,
@@ -1157,11 +1209,15 @@ static void latxs_options_check_tu_hras(void)
     /* A software-RAS hit enters the private return without another page
      * check. Every entry to its owning TU must validate all member pages.
      * Fall back as a whole, including RET, to preserve software-RAS pairing. */
+    /* Native AOT TUs track the saved dependencies at load time. */
+    bool tracked = jit_tu_requested() ? cp_tu() && cp_tu_pages() :
+        !option_tiered && option_tu_hras == 2 && aot_cross_page_tu_enabled() &&
+        option_rastoptp && option_soft_ras && !aot_llvm_codegen_enabled();
+
     if (option_tu_hras &&
-        !(jit_tu_requested() && cp_tu() && cp_tu_pages() &&
-          tucp_fast_lookup_check() &&
+        !(tracked && tucp_fast_lookup_check() &&
           tucp_fast_direct_check() && tucp_fast_fsht_check())) {
-        warn_report("tuhras requires JIT TU page tracking and lookup, direct "
+        warn_report("tuhras requires tracked TU pages and lookup, direct "
                     "and FSHT page checks; using software RAS");
         option_tu_hras = 0;
     }
@@ -1183,8 +1239,8 @@ static void latxs_arch_options_init(void)
 static void latxs_arch_options_check(void)
 {
     bool no_aot = !option_sys_aot && !option_aot_save && !option_aot_load;
-    bool hras_jit = no_aot && jit_tu_requested() && option_hamt &&
-                    option_tu_hras == 2;
+    bool hras_tu = jit_tu_requested() && option_hamt && option_tu_hras == 2;
+    bool hras_jit = no_aot && hras_tu;
     bool plain_tb = no_aot && !jit_tu_requested() && option_hamt &&
                     option_table_addr;
 
@@ -1210,7 +1266,10 @@ static void latxs_arch_options_check(void)
         option_int_opt == IRQ_CHECK_ASYNC_NOTIFY) {
         option_njc_source_jump = 0;
     }
-    if (!hras_jit || option_int_opt != IRQ_CHECK_BLOCK_END) {
+    /* Read-only hot AOT still compiles native TUs online. Only those
+     * emit the outlined IRQ exit; replay uses the saved machine code. */
+    if (!hras_tu || (!no_aot && !aot_hot_tu_lookup_enabled()) ||
+        option_int_opt != IRQ_CHECK_BLOCK_END) {
         option_irq_outline = 0;
     }
     if ((!hras_jit && !(option_hamt && aot_tu_enabled())) ||
@@ -1291,6 +1350,17 @@ static void latx_sys_check_options(void)
         fprintf(stderr, "WARNING: aottucp disabled.\n");
         option_aot_cross_page_tu = 0;
     }
+
+#ifdef CONFIG_SOFTMMU
+    /* Speculative same-page successors can inflate saved TUs even when
+     * training already covers the replay input. Make that expansion opt-in
+     * for native AOT-only cross-page TUs. Recorded successors and required
+     * CALL continuations have their own admission paths. */
+    if (!aot_tu_pretranslate_explicit && aot_cross_page_tu_enabled() &&
+        !jit_tu_requested() && !aot_llvm_codegen_enabled()) {
+        option_aot_tu_pretranslate = 0;
+    }
+#endif
 
     if (option_tucp_fast & ~TUCPFAST_ALL) {
         fprintf(stderr, "WARNING: tucpfast only supports bits 0x%x.\n", TUCPFAST_ALL);
@@ -1623,10 +1693,14 @@ void latx_parse_options(QemuOpts *opts)
     parse_options_bool("aes", option_aes_opt);
     parse_options_bool("aotsys", option_sys_aot);
     parse_options_bool("aotsys", option_aot_save);
-    parse_options_bool("aotfork", option_aot_fork);
     parse_options_bool("waitaot", option_wait_aot);
     parse_options_bool("llvmaot", option_llvm_aot);
     parse_options_bool("aotsys", option_aot_load);
+    parse_options_bool("aotsave", option_aot_save);
+    parse_options_bool("aotload", option_aot_load);
+    if (!option_sys_aot) {
+        option_aot_save = option_aot_load = 0;
+    }
     parse_options_bool("aotgprhb", option_aot_gpr_highbits);
     parse_options_bool("tugprhb", option_tu_gpr_highbits);
     parse_options_bool("lasx", option_enable_lasx);
@@ -1666,7 +1740,13 @@ void latx_parse_options(QemuOpts *opts)
     parse_options_bool("tuhrascopy", option_tu_hras_opt_copy);
     parse_options_tu_mode_bit(opts, "tu", LATX_TU_MODE_JIT);
     parse_options_tu_mode_bit(opts, "aottu", LATX_TU_MODE_AOT);
-    parse_options_bool("aottupretb", option_aot_tu_pretranslate);
+    opt = qemu_opt_find(opts, "aottupretb");
+    if (opt) {
+        option_aot_tu_pretranslate = opt->value.boolean;
+#ifdef CONFIG_SOFTMMU
+        aot_tu_pretranslate_explicit = true;
+#endif
+    }
     parse_options_bool("aottupredisasm", option_aot_tu_pre_disasm);
     if (qemu_opt_find(opts, "tu") || qemu_opt_find(opts, "aottu")) {
         fprintf(stderr, "WARNING: tu/aottu are deprecated; use tumode. "
@@ -1688,6 +1768,44 @@ void latx_parse_options(QemuOpts *opts)
             exit(1);
         }
     }
+    parse_options_bool("tiered", option_tiered);
+    option_aot_hot = option_tiered;
+    parse_options_bool("aothot", option_aot_hot);
+    parse_options_bool("aothotlayout", option_aot_hot_layout);
+    option_aot_hot_lookup = aot_tu_enabled() && jit_tu_enabled() &&
+        option_tiered && option_aot_hot && option_aot_load &&
+        !option_aot_save && !aot_llvm_codegen_enabled();
+    if (option_aot_hot_layout) {
+        error_report("aothotlayout=on is unsupported; AOT hits execute saved code");
+        exit(EXIT_FAILURE);
+    }
+    opt = qemu_opt_find(opts, "aotcoverage");
+    if (opt) {
+        if (opt->value.uint > 100) {
+            error_report("aotcoverage must be between 0 and 100");
+            exit(EXIT_FAILURE);
+        }
+        option_aot_coverage = opt->value.uint;
+    }
+    option_aot_ijmp = !option_tiered || !option_aot_hot ||
+                      aot_llvm_codegen_enabled();
+    parse_options_bool("aotijmp", option_aot_ijmp);
+    option_aot_fork = option_tiered && option_aot_hot;
+    parse_options_bool("aotfork", option_aot_fork);
+    if (option_aot_hot && jit_tu_enabled() && !option_tiered) {
+        error_report("aothot with JIT TU requires tiered=on");
+        exit(EXIT_FAILURE);
+    }
+    if (option_tiered && !jit_tu_enabled()) {
+        error_report("tiered requires JIT TU support and tumode=jit/both");
+        exit(EXIT_FAILURE);
+    }
+#ifndef CONFIG_SOFTMMU
+    if (option_tiered || option_aot_hot) {
+        error_report("tiered/aothot are system-mode options");
+        exit(EXIT_FAILURE);
+    }
+#endif
     parse_options_uint("tumaxtb", option_tu_max_tb);
     opt = qemu_opt_find(opts, "aottumaxtb");
     if (opt) {
@@ -1859,6 +1977,8 @@ void dump_latxs_options(void)
             option_aot_tu_pretranslate);
     latx_options_printf("[LATX-SYS] aot tu disasm   = %d\n",
             option_aot_tu_pre_disasm);
+    latx_options_printf("[LATX-SYS] aot call flags  = %d\n",
+            aot_tu_call_flags_enabled());
     latx_options_printf("[LATX-SYS]       tu max tb = %d\n", option_tu_max_tb);
     latx_options_printf("[LATX-SYS]   aot tu max tb = %d\n",
                        option_aot_tu_max_tb);
@@ -1965,6 +2085,14 @@ void dump_latxs_options(void)
     latx_options_printf("[LATX-SYS] aes opt = %d\n", option_aes_opt);
     latx_options_printf("[LATX-SYS] aot sys opt = %d\n", option_sys_aot);
     latx_options_printf("[LATX-SYS] aot save opt = %d\n", option_aot_save);
+    latx_options_printf("[LATX-SYS] aot indirect jump recording = %d\n",
+                        !!(option_aot_save && option_aot_ijmp &&
+                           aot_tu_enabled()));
+    latx_options_printf("[LATX-SYS] aot flush save opt = %d\n",
+                        option_aot_fork && option_sys_aot &&
+                        option_aot_save);
+    latx_options_printf("[LATX-SYS] tiered = %d, hot AOT = %d\n",
+                        option_tiered, option_aot_hot);
     latx_options_printf("[LATX-SYS] aot load opt = %d\n", option_aot_load);
     latx_options_printf("[LATX-SYS] aot GPR high-bits opt = %d\n",
                         option_aot_gpr_highbits);
@@ -2455,7 +2583,8 @@ void latxs_options_init2(void)
     latx_options_printf("[LATX-SYS] jmp cache inline = %s\n",
             option_intb_njc_inline ? "on" : "off");
     latx_options_printf("[LATX-SYS] jmp cache TLB flush = %s\n",
-            jmp_cache_needs_full_flush() ? "all" : "page");
+            latx_jmp_cache_hash_mode() == LATX_JMP_CACHE_HASH_PAGE ?
+            "page" : "all");
 }
 
 extern void tcg_region_get_info(size_t *size, int *n_mtcc, int *mtcc_n);

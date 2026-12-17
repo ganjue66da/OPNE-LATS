@@ -12,7 +12,7 @@
 #define AOT_TU   0x04
 #define AOT_TU_FLAG_BIT 10
 
-#define AOT_FORMAT_VERSION "-format36"
+#define AOT_FORMAT_VERSION "-format37"
 
 #define AOT_PAGE_MAGIC 0x66666666
 #define AOT_MERGED_MAGIC 0x77777777
@@ -473,6 +473,8 @@ typedef enum aot_rel_kind {
     AOT_NATIVE_SYSTEM,
     /* Source-TB owned direct BL to another guarded direct-entry LLVM function. */
     AOT_NATIVE_LINKED_CALL,
+    /* Materialize a guest address with a zero low 12-bit field. */
+    LOAD_GUEST_PAGE_ADDR,
 } aot_rel_kind;
 
 #define AOT_NATIVE_CALL_STUB_SIZE 64
@@ -521,6 +523,12 @@ typedef struct page_head {
     int32_t curr_page_sum_size;
 } page_head;
 
+/* The low bits record heat. For either marked tier, the upper bits locate
+ * the boundary between fully optimized bodies and their shared tails. */
+#define AOT_TU_TIER_HOT 1U
+#define AOT_TU_TIER_COLD 2U
+#define AOT_TU_TIER_MASK 3U
+
 typedef struct aot_tu_head {
     uint32_t tb_magic;
     uint32_t tu_sum_size;
@@ -529,7 +537,7 @@ typedef struct aot_tu_head {
     uint64_t first_pc;
     uint64_t tu_id;
     uint32_t page_count;
-    uint32_t reserved;
+    uint32_t tier_info;
 } aot_tu_head;
 
 /*
@@ -560,6 +568,22 @@ typedef struct {
     uint32_t page_hash;      // 页面内容哈希值
     uint64_t file_offset;    // 页面在文件中的起始偏移
 } page_info_t;
+
+/*
+ * Optional hot-TU entry index, immediately before the page-info array.
+ * Sorted, unique LE64 fingerprints precede this footer. The page-info array
+ * and aot_tail remain at EOF; files without an index have no gap there.
+ */
+#define AOT_ENTRY_INDEX_MAGIC UINT64_C(0x3158444945544f41) /* AOTEIDX1 */
+#define AOT_ENTRY_INDEX_VERSION 1
+#define AOT_ENTRY_PREFIX_SIZE 16
+
+typedef struct aot_entry_index_footer {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint64_t checksum;
+} aot_entry_index_footer;
 
 /* 页面信息数组头部（位于文件尾部，aot_tail 之前） */
 #ifdef __cplusplus

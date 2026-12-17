@@ -65,7 +65,11 @@ static inline __attribute__((unused)) bool aot_tu_requested(void)
 { return option_tu_mode & LATX_TU_MODE_AOT; }
 static inline __attribute__((unused)) bool aot_tu_enabled(void)
 { return option_sys_aot && aot_tu_requested(); }
-typedef struct CPUEnv { void *syscall_tb; struct { bool initialized; unsigned mtcc_id; } ras_tp; } CPUEnv;
+typedef struct CPUEnv {
+    void *syscall_tb;
+    unsigned fp_replay_cache[1], fp_adaptive[1];
+    struct { bool initialized; unsigned mtcc_id; } ras_tp;
+} CPUEnv;
 typedef struct CPUState { CPUEnv *env_ptr; } CPUState;
 typedef union run_on_cpu_data {
     unsigned host_int;
@@ -86,6 +90,7 @@ static unsigned save_requests, removed, plugins;
 #define CODE_GEN_HTABLE_SIZE 1
 #define tb_htable_initial_capacity() CODE_GEN_HTABLE_SIZE
 #define latxs_flush_soft_ras(cpu) ((void)(cpu))
+#define latxs_hot_flush() ((void)0)
 #define flaged_shadow_htable_reset() ((void)0)
 #define flaged_shadow_htable_reset_mtcc(id) ((void)(id))
 #define tb_remove_all() (removed |= 3)
@@ -93,6 +98,7 @@ static unsigned save_requests, removed, plugins;
 #define tcg_region_reset_all() ((void)0)
 #define tcg_region_reset_mtcc(id) ((void)(id))
 #define qatomic_inc(p) (++*(p))
+#define qatomic_read(p) (*(p))
 #define qemu_plugin_flush_cb() (++plugins)
 /*
  * Models success, an in-flight save, or failed fork without touching

@@ -78,7 +78,8 @@ static bool hamt_native_guest_rmw(CPUX86State *env)
 
 static const AOTNativeRecord *hamt_native_fault_record(uintptr_t epc)
 {
-    if (!aot_tu_enabled() || !option_aot_load) {
+    if (!aot_tu_enabled() || !option_aot_load ||
+        !qatomic_load_acquire(&latxs_aot_native_published)) {
         return NULL;
     }
     TranslationBlock *tb = tcg_tb_lookup(epc);

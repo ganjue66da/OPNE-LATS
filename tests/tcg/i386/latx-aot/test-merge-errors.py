@@ -16,6 +16,8 @@ spec.loader.exec_module(harness)
 assert harness.source.count('fwrite(') == 1, (
     'route writes through errno capture')
 helpers = r'''
+#undef aot_verbose_log
+#define aot_verbose_log(...) fprintf(stderr, __VA_ARGS__)
 static int results[4], result_index;
 static int fake_merge_file(const char *name, uint32_t mode)
 { (void)name; (void)mode; return results[result_index++]; }

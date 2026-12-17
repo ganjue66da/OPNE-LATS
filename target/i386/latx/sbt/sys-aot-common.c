@@ -24,6 +24,29 @@ bool aot_host_pc_in_main_ram(void *host_pc)
 
     return block && block->mr == current_machine->ram;
 }
+
+/* Unlike a live TB's address, a recorded hint may name a stale RAM offset.
+ * Main RAM lasts through save; refuse a shared mapping that can change after
+ * the fork, between re-disassembly and page serialization. */
+uint8_t *aot_private_main_ram_page(uint64_t ram_addr)
+{
+    MemoryRegion *ram = current_machine->ram;
+    RAMBlock *block = ram ? ram->ram_block : NULL;
+
+    if (!block || qemu_ram_is_shared(block) ||
+        (ram_addr & ~TARGET_PAGE_MASK)) {
+        return NULL;
+    }
+    ram_addr_t offset = qemu_ram_get_offset(block);
+    ram_addr_t length = qemu_ram_get_used_length(block);
+    uint8_t *host = qemu_ram_get_host_addr(block);
+
+    if (!host || ram_addr < offset || length < TARGET_PAGE_SIZE ||
+        ram_addr - offset > length - TARGET_PAGE_SIZE) {
+        return NULL;
+    }
+    return host + (ram_addr - offset);
+}
 #endif
 
 FILE *aot_open_spool_file(void)
@@ -225,9 +248,11 @@ bool aot_file_writer_commit(AOTFileWriter *writer)
     return success;
 }
 
-void *load_file_to_mem(char *file_name, uint64_t *size, uint32_t aot_mode)
+void *load_file_to_mem_with_native_core(const char *file_name, uint64_t *size,
+        uint32_t aot_mode, bool remove_invalid, bool *has_native_core)
 {
     struct stat sb;
+    void *mem_ptr = MAP_FAILED;
     int fd = open(file_name, O_RDONLY);
     if (fd == -1) {
         fprintf(stderr, "[AOT] File: open %s failed\n", file_name);
@@ -244,11 +269,9 @@ void *load_file_to_mem(char *file_name, uint64_t *size, uint32_t aot_mode)
     }
     if (sb.st_size < sizeof(aot_tail)) {
         fprintf(stderr, "[AOT] File: truncated file: %s\n", file_name);
-        remove(file_name);
-        close(fd);
-        return NULL;
+        goto invalid;
     }
-    void *mem_ptr = mmap(NULL, sb.st_size, PROT_READ | PROT_WRITE,
+    mem_ptr = mmap(NULL, sb.st_size, PROT_READ | PROT_WRITE,
             MAP_PRIVATE, fd, 0);
     if (mem_ptr == MAP_FAILED) {
         fprintf(stderr, "[AOT] File: mmap failed, errno=%d, err_msg=\"%s\", line:%d\n",
@@ -256,21 +279,33 @@ void *load_file_to_mem(char *file_name, uint64_t *size, uint32_t aot_mode)
         close(fd);
         return NULL;
     }
-    if (!validate_aot_layout(mem_ptr, sb.st_size)) {
+    if (!validate_aot_layout_with_native_core(mem_ptr, sb.st_size,
+                                               has_native_core)) {
         fprintf(stderr, "[AOT] File: invalid layout: %s\n", file_name);
-        munmap(mem_ptr, sb.st_size);
-        remove(file_name);
-        close(fd);
-        return NULL;
+        goto invalid;
     }
     if (!test_integrity(fd, aot_mode)) {
         fprintf(stderr, "[AOT] File: integrity check failed: %s\n", file_name);
-        munmap(mem_ptr, sb.st_size);
-        remove(file_name);
-        close(fd);
-        return NULL;
+        goto invalid;
     }
     *size = sb.st_size;
     close(fd);
     return mem_ptr;
+
+invalid:
+    if (mem_ptr != MAP_FAILED) {
+        munmap(mem_ptr, sb.st_size);
+    }
+    if (remove_invalid) {
+        remove(file_name);
+    }
+    close(fd);
+    return NULL;
+}
+
+void *load_file_to_mem(const char *file_name, uint64_t *size,
+                       uint32_t aot_mode, bool remove_invalid)
+{
+    return load_file_to_mem_with_native_core(file_name, size, aot_mode,
+                                             remove_invalid, NULL);
 }

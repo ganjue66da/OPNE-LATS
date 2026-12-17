@@ -22,8 +22,8 @@ source = r'''
 typedef struct { uint64_t size; } AOTPublishedFile;
 static AOTPublishedFile first = {100}, second = {200};
 static AOTPublishedFile *available;
-static int merge_result, loads, retired, option_aot_load;
-static int option_verbose, option_aot_save = 1;
+static int merge_result, merges, loads, retired;
+static int option_verbose, option_aot_save = 1, option_aot_load = 1;
 #define AOT_USER 2
 static bool cross_tu, worker_running, missing;
 static int requests;
@@ -33,7 +33,8 @@ static void aot_request_tu_merge(bool merge) { (void)merge; requests++; }
 static bool aot_base_file_missing(const char *name) { return missing; }
 #define qatomic_rcu_read(p) (*(p))
 #define qatomic_rcu_set(p, v) (*(p) = (v))
-static int aot_merge_all(const char *n, uint32_t m) { return merge_result; }
+static int aot_merge_all(const char *n, uint32_t m)
+{ merges++; return merge_result; }
 static AOTPublishedFile *load_aot_file(const char *n, uint32_t m)
 { loads++; return available; }
 static void aot_defer_free_file(AOTPublishedFile *f) { assert(f); retired++; }
@@ -42,7 +43,7 @@ int main(void) {
     for (uint32_t mode = 1; mode <= 2; mode++) {
         AOTPublishedFile *published = 0;
         bool pending = false;
-        loads = retired = option_aot_load = merge_result = 0;
+        loads = retired = merge_result = 0;
         available = 0;
         missing = true;
         /* Missing base is harmless and can be retried by a later request. */
@@ -120,6 +121,27 @@ int main(void) {
     assert(!aot_merge_and_publish("base", AOT_USER, &published, &pending,
                                       false));
     assert(requests == before + 1);
+
+    /* A cold save can merge updates but must never open or publish them. */
+    published = NULL;
+    worker_running = false;
+    option_aot_load = 0;
+    merge_result = 1;
+    int old_loads = loads, old_merges = merges;
+    assert(aot_merge_and_publish("base", AOT_USER, &published, &pending,
+                                 true));
+    assert(!published && !pending && !option_aot_load);
+    assert(merges == old_merges + 1 && loads == old_loads);
+
+    /* A read-only caller can inspect a base without merging increments. */
+    option_aot_save = 0;
+    option_aot_load = 1;
+    available = &second;
+    old_merges = merges;
+    assert(!aot_merge_and_publish("base", AOT_USER, &published, &pending,
+                                  true));
+    assert(published == &second && !pending && option_aot_load);
+    assert(merges == old_merges && loads == old_loads + 1);
 }
 '''
 with tempfile.TemporaryDirectory(prefix="aot-publish-") as work:
@@ -127,4 +149,4 @@ with tempfile.TemporaryDirectory(prefix="aot-publish-") as work:
     subprocess.run([os.environ.get("CC", "cc"), "-x", "c", "-",
                     "-o", binary], input=source, text=True, check=True)
     subprocess.run([binary], check=True)
-print("PASS: notified publication, idle polls and transient load retries")
+print("PASS: publication, transient retries and independent load/save options")

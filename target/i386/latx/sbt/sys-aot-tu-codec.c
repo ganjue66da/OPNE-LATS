@@ -338,7 +338,7 @@ GBytes *aot_pack_function_tus(const GPtrArray *fragments, uint64_t entry)
 
 bool aot_encode_tu(FILE *file, TranslationBlock **tb_vector, int tb_count,
                    const aot_tu_page *tu_pages, uint32_t mapping_count,
-                   int *record_size, uint64_t *tu_id)
+                   uint32_t tier_info, int *record_size, uint64_t *tu_id)
 {
     aot_tu_head tu_head = { 0 };
     aot_rel *saved_rels = NULL;
@@ -393,6 +393,7 @@ bool aot_encode_tu(FILE *file, TranslationBlock **tb_vector, int tb_count,
     }
 
     tu_head.page_count = mapping_count;
+    tu_head.tier_info = tier_info;
     tu_head.tu_id = aot_make_tu_id(tb_vector, tb_count, tu_pages,
             tu_head.page_count);
 

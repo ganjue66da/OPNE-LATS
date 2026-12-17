@@ -49,6 +49,106 @@ static IR2_OPND prepare_cmp_sf(IR2_OPND *src0, IR2_OPND *src1, int os)
     return result;
 }
 
+#ifdef CONFIG_LATX_TU
+/* add_tu emits the delayed recipe on the NEXT edge.  A fixed hot TU may
+ * deliberately leave that edge outside the unit: it still needs complete
+ * flags, but must not make the internal TARGET edge calculate dead flags.
+ * Keep the existing adjacent case and require an internal, proven dead-flags
+ * target before admitting an external or missing fallthrough. */
+static bool tu_defer_next_flags(TranslationBlock *tb,
+                                    TranslationBlock *next,
+                                    TranslationBlock *target)
+{
+    if (next && next->s_data->eflag_use == 0) {
+        return false;
+    }
+    if (!target || target->s_data->eflag_use != 0) {
+        return false;
+    }
+    if (next && tb_is_adjacent(tb, next)) {
+        return true;
+    }
+#ifdef CONFIG_SOFTMMU
+    return tb_is_in_tb_list(target) &&
+           (!next || !tb_is_in_tb_list(next));
+#else
+    return false;
+#endif
+}
+
+#ifdef CONFIG_SOFTMMU
+/* The entry summary also covers paths which may fault before overwriting
+ * flags. For a newly deferred local edge, prove the overwrite in a straight
+ * line of nonfaulting integer instructions in the actual NEXT member. */
+static bool tu_next_overwrites_flags_safely(const TranslationBlock *next)
+{
+    IR1_INST *ir1 = next->s_data->ir1;
+
+    for (unsigned i = 0; i < next->icount; i++, ir1++) {
+        if (ir1_prefix(ir1)) {
+            return false;
+        }
+        switch (ir1_opcode(ir1)) {
+        case X86_INS_NOP:
+            continue;
+        case X86_INS_MOV:
+        case X86_INS_ADD:
+        case X86_INS_SUB:
+        case X86_INS_CMP:
+        case X86_INS_TEST:
+        case X86_INS_AND:
+        case X86_INS_OR:
+        case X86_INS_XOR:
+            break;
+        default:
+            return false;
+        }
+        for (unsigned op = 0; op < ir1_opnd_num(ir1); op++) {
+            IR1_OPND *operand = ir1_get_opnd(ir1, op);
+
+            if (!ir1_opnd_is_gpr(operand) && !ir1_opnd_is_imm(operand)) {
+                return false;
+            }
+        }
+        IR1_EFLAG_USEDEF flags = latxs_ir1_get_tu_eflag_usedef(ir1);
+
+        if (flags.use) {
+            return false;
+        }
+        if (flags.def == __ALL_EFLAGS) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+/* Defer materialization to exactly the successor that can consume flags.
+ * Existing patterns support NEXT recipes; system hot regions also have live
+ * cold TARGET exits while their native NEXT path overwrites all flags. */
+static int tu_defer_flag_edge(TranslationBlock *tb,
+                               TranslationBlock *next,
+                               TranslationBlock *target)
+{
+    if (tu_defer_next_flags(tb, next, target)) return 1;
+#ifdef CONFIG_SOFTMMU
+    if (next && tb_is_in_tb_list(next) && !next->s_data->eflag_use) {
+        if (!target) {
+            return 2;
+        }
+        if (target->s_data->eflag_use &&
+            (!tb_is_in_tb_list(target) ||
+             (latxs_tu_aot_cold_backedge(tb) && tb_is_adjacent(tb, next) &&
+              tu_next_overwrites_flags_safely(next)))) {
+            return 2;
+        }
+    }
+#endif
+    return 0;
+}
+
+#endif
+
 static
 bool translate_cmp_jcc(IR1_INST *pir1)
 {
@@ -108,11 +208,9 @@ bool translate_cmp_jcc(IR1_INST *pir1)
     TU_EFLAG_OPT_RESET(tu_data);
     if (td->is_tu_mode && tu_next_eflag_use == 1 &&
         flag_reduction_tu_cmp_jcc() && flag_reduction_tu_next() &&
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -196,6 +294,7 @@ bool translate_cmp_jcc(IR1_INST *pir1)
         if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             int os = ir1_opnd_size(opnd0); /* 8, 16, 32, 64 */
             tu_data->eflag_opt_data.ef_opcode = LISA_X86SUB_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = src0;
@@ -690,6 +789,7 @@ bool translate_test_xxcc_con(IR1_INST *pir1)
 
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86AND_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = td->ptn_itemp0;
@@ -951,6 +1051,7 @@ bool translate_test_xxcc_con(IR1_INST *pir1)
     return true;
 }
 
+
 static
 bool translate_test_jcc(IR1_INST *pir1)
 {
@@ -1017,11 +1118,9 @@ bool translate_test_jcc(IR1_INST *pir1)
     TU_EFLAG_OPT_RESET(tu_data);
     if (td->is_tu_mode && tu_next_eflag_use == 1 &&
         flag_reduction_tu_test_jcc() && flag_reduction_tu_next() &&
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -1043,6 +1142,7 @@ bool translate_test_jcc(IR1_INST *pir1)
             if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
                 TU_EFLAG_OPT_SET(tu_data);
+                tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
                 tu_data->eflag_opt_data.ef_opcode = LISA_X86AND_B + (os >> 4) - (os >> 6);
                 tu_data->eflag_opt_data.ef_opnd0 = src0;
                 tu_data->eflag_opt_data.ef_opnd1 = src0;
@@ -1063,6 +1163,7 @@ bool translate_test_jcc(IR1_INST *pir1)
             if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
                 TU_EFLAG_OPT_SET(tu_data);
+                tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
                 tu_data->eflag_opt_data.ef_opcode = LISA_X86AND_B + (os >> 4) - (os >> 6);
                 tu_data->eflag_opt_data.ef_opnd0 = src0;
                 tu_data->eflag_opt_data.ef_opnd1 = src1;
@@ -1253,11 +1354,9 @@ bool translate_and_jcc(IR1_INST *pir1)
     TU_EFLAG_OPT_RESET(tu_data);
     if (td->is_tu_mode && tu_next_eflag_use == 1 &&
         flag_reduction_tu_and_jcc() && flag_reduction_tu_next() &&
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -1325,6 +1424,7 @@ bool translate_and_jcc(IR1_INST *pir1)
         if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86AND_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = cond_z;
@@ -1450,10 +1550,8 @@ bool translate_and_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_SOFTMMU
         (tb->flags & HF_HAMT_EN_MASK) &&
 #endif
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0) {
-        tu_eflag_opt = 1;
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb)) {
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 
     if (td->avoid_tu_eflag_opt) {
@@ -1528,6 +1626,7 @@ bool translate_and_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_LATX_TU
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86AND_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = td->ptn_itemp0;
@@ -1638,11 +1737,9 @@ bool translate_or_jcc(IR1_INST *pir1)
     TU_EFLAG_OPT_RESET(tu_data);
     if (td->is_tu_mode && tu_next_eflag_use == 1 &&
         flag_reduction_tu_or_jcc() && flag_reduction_tu_next() &&
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -1710,6 +1807,7 @@ bool translate_or_jcc(IR1_INST *pir1)
         if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86OR_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = cond_z;
@@ -1836,11 +1934,9 @@ bool translate_or_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_SOFTMMU
         (tb->flags & HF_HAMT_EN_MASK) &&
 #endif
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -1914,6 +2010,7 @@ bool translate_or_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_LATX_TU
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86OR_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = td->ptn_itemp0;
@@ -2116,11 +2213,9 @@ static bool translate_xor_jcc(IR1_INST *pir1)
     TU_EFLAG_OPT_RESET(tu_data);
     if (td->is_tu_mode && tu_next_eflag_use == 1 &&
         flag_reduction_tu_xor_jcc() && flag_reduction_tu_next() &&
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -2188,6 +2283,7 @@ static bool translate_xor_jcc(IR1_INST *pir1)
         if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86OR_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = cond_z;
@@ -2314,11 +2410,9 @@ bool translate_xor_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_SOFTMMU
         (tb->flags & HF_HAMT_EN_MASK) &&
 #endif
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -2392,6 +2486,7 @@ bool translate_xor_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_LATX_TU
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86OR_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = td->ptn_itemp0;
@@ -2700,11 +2795,9 @@ bool translate_bt_jcc(IR1_INST *pir1)
     TU_EFLAG_OPT_RESET(tu_data);
     if (td->is_tu_mode && tu_next_eflag_use == 1 &&
         flag_reduction_tu_bt_jcc() && flag_reduction_tu_next() &&
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -2804,6 +2897,7 @@ bool translate_bt_jcc(IR1_INST *pir1)
         if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
             TU_EFLAG_OPT_SET_I(tu_data, LISA_X86MTFLAG, bit_eflags, 0x1);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
 #endif
         } else {
             latxs_append_ir2_opnd1i(LISA_X86MTFLAG, &bit_eflags, 0x1);
@@ -3203,11 +3297,9 @@ bool translate_cmp_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_SOFTMMU
         (tb->flags & HF_HAMT_EN_MASK) &&
 #endif
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -3296,6 +3388,7 @@ bool translate_cmp_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_LATX_TU
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             int os = ir1_opnd_size(opnd0); /* 8, 16, 32, 64 */
             tu_data->eflag_opt_data.ef_opcode = LISA_X86SUB_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = td->ptn_itemp0;
@@ -3448,11 +3541,9 @@ bool translate_test_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_SOFTMMU
         (tb->flags & HF_HAMT_EN_MASK) &&
 #endif
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 #endif
 
@@ -3515,6 +3606,7 @@ bool translate_test_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_LATX_TU
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             int os = ir1_opnd_size(opnd0); /* 8, 16, 32, 64 */
             tu_data->eflag_opt_data.ef_opcode = LISA_X86AND_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = td->ptn_itemp0;
@@ -3704,11 +3796,9 @@ bool translate_bt_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_SOFTMMU
         (tb->flags & HF_HAMT_EN_MASK) &&
 #endif
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 
     if (td->avoid_tu_eflag_opt) {
@@ -3819,6 +3909,7 @@ bool translate_bt_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_LATX_TU
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET_I(tu_data, LISA_X86MTFLAG, bit_eflags, 0x1);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
         }
 #endif
         if (!tu_next_eflag_use || tu_eflag_opt) {
@@ -4521,10 +4612,8 @@ bool translate_sub_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_SOFTMMU
         (tb->flags & HF_HAMT_EN_MASK) &&
 #endif
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0) {
-        tu_eflag_opt = 1;
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb)) {
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 
     if (td->avoid_tu_eflag_opt) {
@@ -4561,6 +4650,7 @@ bool translate_sub_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_LATX_TU
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86SUB_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = td->ptn_itemp0;
@@ -4691,11 +4781,9 @@ bool translate_sar_jcc(IR1_INST *pir1)
     TU_EFLAG_OPT_RESET(tu_data);
     if (td->is_tu_mode && tu_next_eflag_use == 1 &&
         flag_reduction_tu_sar_jcc() && flag_reduction_tu_next() &&
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 
     if (tb->cflags & CF_USE_ICOUNT) {
@@ -4759,6 +4847,7 @@ bool translate_sar_jcc(IR1_INST *pir1)
         if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86SRA_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = src;
@@ -4864,11 +4953,9 @@ bool translate_shr_jcc(IR1_INST *pir1)
     TU_EFLAG_OPT_RESET(tu_data);
     if (td->is_tu_mode && tu_next_eflag_use == 1 &&
         flag_reduction_tu_shr_jcc() && flag_reduction_tu_next() &&
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0)
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb))
     {
-        tu_eflag_opt = 1;
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 
     if (tb->cflags & CF_USE_ICOUNT) {
@@ -4924,6 +5011,7 @@ bool translate_shr_jcc(IR1_INST *pir1)
         if (tu_eflag_opt) {
 #ifdef CONFIG_LATX_TU
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86SRL_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = src;
@@ -5009,10 +5097,8 @@ bool translate_shr_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_SOFTMMU
         (tb->flags & HF_HAMT_EN_MASK) &&
 #endif
-        tu_next_tb && tu_next_tb->s_data->eflag_use != 0 &&
-        tb_is_adjacent(tb, tu_next_tb) &&
-        tu_target_tb && tu_target_tb->s_data->eflag_use == 0) {
-        tu_eflag_opt = 1;
+        tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb)) {
+        tu_eflag_opt = tu_defer_flag_edge(tb, tu_next_tb, tu_target_tb);
     }
 
     if (td->avoid_tu_eflag_opt || (tb->cflags & CF_USE_ICOUNT)) {
@@ -5065,6 +5151,7 @@ bool translate_shr_xx_jcc(IR1_INST *pir1)
 #ifdef CONFIG_LATX_TU
         if (tu_eflag_opt) {
             TU_EFLAG_OPT_SET(tu_data);
+            tu_data->eflag_opt_data.ef_valid = tu_eflag_opt;
             tu_data->eflag_opt_data.ef_opcode =
                 LISA_X86SRL_B + (os >> 4) - (os >> 6);
             tu_data->eflag_opt_data.ef_opnd0 = td->ptn_itemp0;

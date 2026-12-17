@@ -596,7 +596,7 @@ bool test_tb_reloc(aot_rel *aot_rel_table, uint32_t rel_count,
         return true;
     }
     uint64_t guest_addr;
-    for (int i = 0; i < rel_count; i++) {
+    for (uint32_t i = 0; i < rel_count; i++) {
         int kind = aot_rel_table[i].kind;
         if (kind == LOAD_GUEST_ADDR32) {
             int rel_slots_num = aot_rel_table[i].rel_slots_num;
@@ -607,6 +607,14 @@ bool test_tb_reloc(aot_rel *aot_rel_table, uint32_t rel_count,
             guest_addr = (uint32_t)(tb_pc + aot_rel_table[i].extra_addend);
             /* A two-slot sequence cannot clear lu12i.w's sign extension. */
             if (rel_slots_num == 2 && (guest_addr & (1ULL << 31))) {
+                return false;
+            }
+        } else if (kind == LOAD_GUEST_PAGE_ADDR) {
+            unsigned slots = aot_rel_table[i].rel_slots_num;
+            unsigned needed = aot_guest_page_reloc_slots(
+                tb_pc + aot_rel_table[i].extra_addend);
+
+            if (!needed || needed > slots || slots > 2) {
                 return false;
             }
         } else if (kind == LOAD_GUEST_ADDR) {
@@ -709,6 +717,18 @@ void aot_do_tb_reloc(ENV *lsenv, TranslationBlock *tb, aot_rel *aot_rel_table,
             *pinsn |= (offset & 0x3fff) << 10;
             break;
 #endif
+        case LOAD_GUEST_PAGE_ADDR:
+            guest_addr = tb->pc + aot_rel_table[i].extra_addend;
+            lsassert((*pinsn & 0xfe000000) == 0x14000000); /* lu12i.w */
+            *pinsn = (*pinsn & 0xfe00001f) |
+                     (((guest_addr >> 12) & 0xfffff) << 5);
+            if (aot_rel_table[i].rel_slots_num == 2) {
+                pinsn++;
+                lsassert((*pinsn & 0xfe000000) == 0x16000000); /* lu32i.d */
+                *pinsn = (*pinsn & 0xfe00001f) |
+                         (((guest_addr >> 32) & 0xfffff) << 5);
+            }
+            break;
         case LOAD_GUEST_ADDR:
         case LOAD_GUEST_ADDR32:
             guest_addr = tb->pc + aot_rel_table[i].extra_addend;

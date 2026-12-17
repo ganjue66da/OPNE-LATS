@@ -44,18 +44,28 @@ typedef struct CPUJumpCacheEntry {
     vaddr pc;
 } CPUJumpCacheEntry;
 
-struct CPUJumpCache {
-    struct rcu_head rcu;
-    CPUJumpCacheEntry array[];
-};
 #else
 typedef struct CPUJumpCacheEntry {
     TranslationBlock *tb;
 } CPUJumpCacheEntry;
 
+#endif
+
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+#define TB_JMP_DEP_BITS 10
+
+/* Per bank, written only by the vCPU that publishes the jump entries. */
+typedef struct CPUJumpCacheDeps {
+    uint64_t buckets[1 << TB_JMP_DEP_BITS];
+    bool used;
+} CPUJumpCacheDeps;
+#endif
+
 struct CPUJumpCache {
     struct rcu_head rcu;
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LATX_TU)
+    CPUJumpCacheDeps *deps;
+#endif
     CPUJumpCacheEntry array[];
 };
-#endif
 #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
